@@ -1,0 +1,92 @@
+diff --git a/vllm_ascend/patch/worker/__init__.py b/vllm_ascend/patch/worker/__init__.py
+index 9ee77d2..325ab2e 100644
+--- a/vllm_ascend/patch/worker/__init__.py
++++ b/vllm_ascend/patch/worker/__init__.py
+@@ -35,6 +35,7 @@ import vllm_ascend.patch.worker.patch_step3p5  # noqa
+ if not is_310p():
+     import vllm_ascend.patch.worker.patch_qwen3_5  # noqa
+     import vllm_ascend.patch.worker.patch_qwen3_dflash  # noqa
++    import vllm_ascend.patch.worker.patch_qwen3_dflare  # noqa
+     import vllm_ascend.patch.worker.patch_qwen3vl  # noqa
+ else:
+     import vllm_ascend.patch.worker.patch_idex_310  # noqa
+diff --git a/vllm_ascend/patch/worker/patch_qwen3_dflare.py b/vllm_ascend/patch/worker/patch_qwen3_dflare.py
+new file mode 100644
+index 0000000..fdcdc65
+--- /dev/null
++++ b/vllm_ascend/patch/worker/patch_qwen3_dflare.py
+@@ -0,0 +1,74 @@
++#
++# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
++# This file is a part of the vllm-ascend project.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++#
++
++import torch
++
++try:
++    from vllm.model_executor.models.qwen3_dflare import (
++        DFlareQwen3ForCausalLM,
++        DFlareQwen3Model,
++    )
++except ImportError:
++    DFlareQwen3ForCausalLM = None
++    DFlareQwen3Model = None
++
++
++def _dflare_normalize_and_rope_context_k(
++    self,
++    all_k: torch.Tensor,
++    context_positions: torch.Tensor,
++    num_ctx: int,
++    num_layers: int,
++    kv_size: int,
++) -> torch.Tensor:
++    """Ascend NPU context K-norm and RoPE for DFlare.
++
++    Mirrors ``patch_qwen3_dflash.py``:
++    - runs per-layer 3D ``k_norm`` on ``[num_ctx, nkv, hd]`` because Ascend
++      does not support CUDA's grouped 4D ``ops.rms_norm``;
++    - passes a non-None cloned ``tmpv`` key buffer to ``rotary_emb`` because
++      Ascend's fused rotary kernel rejects ``key=None``.
++    """
++    all_k_normed = torch.empty_like(all_k)
++    for i in range(num_layers):
++        k_norm_layer = self.layers[i].self_attn.k_norm
++        all_k_normed[i] = k_norm_layer(all_k[i])
++
++    all_k_flat = all_k_normed.view(num_layers * num_ctx, kv_size)
++    positions_repeated = context_positions.repeat(num_layers)
++    tmpv = all_k_flat.clone()
++    self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, tmpv)
++    return all_k_flat
++
++
++if DFlareQwen3Model is not None:
++    DFlareQwen3Model._normalize_and_rope_context_k = _dflare_normalize_and_rope_context_k
++
++if DFlareQwen3ForCausalLM is not None:
++    _orig_dflare_read_mask_embedding = DFlareQwen3ForCausalLM._read_mask_embedding
++    if not getattr(_orig_dflare_read_mask_embedding, "_ascend_safe_read_mask", False):
++
++        def _patched_dflare_read_mask_embedding(self):
++            try:
++                return _orig_dflare_read_mask_embedding(self)
++            except Exception:
++                return None
++
++        _patched_dflare_read_mask_embedding._ascend_safe_read_mask = True
++        DFlareQwen3ForCausalLM._read_mask_embedding = (
++            _patched_dflare_read_mask_embedding
++        )
