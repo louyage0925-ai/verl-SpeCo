@@ -50,6 +50,11 @@ _DFLASH2_ARCHITECTURE_ALIASES = {
     "Qwen3DFlash2Model",
 }
 
+_DFLARE_ARCHITECTURE_ALIASES = {
+    "DFlareDraftModel",
+    "DFlashDFlareDraftModel",
+}
+
 
 def _normalize_int_list(value):
     if value is None:
@@ -243,6 +248,7 @@ class AutoDraftModelConfig:
             and architecture not in _DSV4_DSPARK_ARCHITECTURE_ALIASES
             and architecture not in _DOMINO_ARCHITECTURE_ALIASES
             and architecture not in _DFLASH2_ARCHITECTURE_ALIASES
+            and architecture not in _DFLARE_ARCHITECTURE_ALIASES
         ):
             raise ValueError(f"Architecture {architecture} not supported")
 
@@ -276,6 +282,15 @@ class AutoDraftModelConfig:
                 config.setdefault(key, value)
             config["model_type"] = DFlash2Config.model_type
             config["architectures"] = ["DFlash2DraftModel"]
+        elif architecture in _DFLARE_ARCHITECTURE_ALIASES:
+            from .dflare import DFlareConfig
+
+            config_class = DFlareConfig
+            nested = config.get("dflash_config") or {}
+            for key, value in nested.items():
+                config.setdefault(key, value)
+            config["model_type"] = DFlareConfig.model_type
+            config["architectures"] = ["DFlareDraftModel"]
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
 

@@ -52,11 +52,11 @@ def prepare_standalone_cpu_batch(
     )
     read_deadline = time.monotonic() + read_timeout
     algorithm = feature_contract.algorithm.upper()
-    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "EAGLE3"} or (
+    if algorithm not in {"DSPARK", "DSV4_DSPARK", "DFLASH", "DFLARE", "EAGLE3"} or (
         feature_contract.use_logits
     ):
         raise ValueError(
-            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/EAGLE3 hidden "
+            "Reference prefetch supports DSPARK/DSV4_DSPARK/DFLASH/DFLARE/EAGLE3 hidden "
             "supervision only"
         )
     if not feature_contract.require_full_alignment:
@@ -66,6 +66,7 @@ def prepare_standalone_cpu_batch(
         # DSV4-Flash DSpark shares the DSpark block-drafter context layouts.
         "DSV4_DSPARK": {"dflash_aux", "dflash_aux_plus_last"},
         "DFLASH": {"dflash_aux", "dflash_aux_plus_last"},
+        "DFLARE": {"dflash_aux", "dflash_aux_plus_last"},
         "EAGLE3": {"eagle3_aux_plus_last"},
     }
     if feature_contract.hidden_states_layout not in valid_layouts[algorithm]:

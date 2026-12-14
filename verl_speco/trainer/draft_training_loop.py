@@ -282,7 +282,7 @@ async def _run_standalone_draft_training_async(
                     store.prepare_batch,
                     max_window=training_cfg.get(
                         f"{algorithm}_max_window",
-                        512 if algorithm == "dflash" else None,
+                        512 if algorithm in {"dflash", "dflare"} else None,
                     ),
                     packing=bool(packing_cfg.get("enable", False)),
                     block_size=int(
@@ -1177,6 +1177,23 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
             "mask_token_id",
         ),
     ),
+    "dflare": (
+        "dflash_config",
+        (
+            "block_size",
+            "num_anchors",
+            "loss_decay_gamma",
+            "target_layer_ids",
+            "num_context_layers",
+            "num_target_layers",
+            "target_num_hidden_layers",
+            "mask_token_id",
+            "use_heterogeneous_kv",
+            "use_fusion_softmax",
+            "fusion_init_mode",
+            "fusion_init_alpha",
+        ),
+    ),
     "dspark": (
         "dspark_config",
         (
@@ -1242,6 +1259,7 @@ _VARIANT_RUNTIME_ALIASES: dict[str, tuple[str, tuple[str, ...]]] = {
 _STANDALONE_TRAINING_LAYER_KEYS = {
     "dflash": "dflash_target_layer_ids",
     "dflash2": "dflash2_target_layer_ids",
+    "dflare": "dflare_target_layer_ids",
     "dspark": "dspark_target_layer_ids",
     "dsv4_dspark": "dsv4_dspark_target_layer_ids",
     "domino": "domino_target_layer_ids",
@@ -1394,7 +1412,14 @@ def _rewrite_standalone_block_runtime_config(
     contract and only merge the alias fields needed by vLLM/SGLang.
     """
     backend_type = getattr(getattr(trainer, "backend", None), "model_type", None)
-    if backend_type not in {"dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}:
+    if backend_type not in {
+        "dflash",
+        "dflash2",
+        "dflare",
+        "dspark",
+        "dsv4_dspark",
+        "domino",
+    }:
         return
 
     if completed_future is not None:
@@ -1520,6 +1545,17 @@ def _rewrite_standalone_block_runtime_config(
         # name for DeepSeek-V4, so export the identity of this draft backbone.
         runtime_config["model_type"] = "qwen3"
         runtime_config["architectures"] = ["Qwen3DSparkModel"]
+    elif (
+        source_runtime_config is None
+        and backend_type == "dflare"
+        and runtime_config.get("model_type") == "dflare"
+        and runtime_config.get("speculators_config") is None
+    ):
+        # Export a vLLM-consumable AutoConfig model_type while keeping
+        # DFlareDraftModel so vLLM dispatches to DFlareQwen3ForCausalLM and
+        # verl-SpeCo reloads it as DFlareConfig.
+        runtime_config["model_type"] = "qwen3"
+        runtime_config["architectures"] = ["DFlareDraftModel"]
 
     runtime_config["speco_training_model_type"] = backend_type
     common_alias_keys = ("target_layer_ids", "mask_token_id", "num_context_layers")
@@ -1593,7 +1629,7 @@ def _build_training_device_mesh(draft_config, world_size: int) -> DeviceMesh | N
 
 def _block_metric_prefix(trainer: DrafterBaseTrainer) -> str | None:
     model_type = str(getattr(getattr(trainer, "backend", None), "model_type", "") or "")
-    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dsv4_dspark"}:
+    if model_type in {"dflash", "dspark", "eagle3", "dflash2", "dflare", "dsv4_dspark"}:
         return model_type
     return None
 
@@ -1654,7 +1690,7 @@ def _standalone_step_metrics(
     }
     prefix = _block_metric_prefix(trainer)
     if prefix is not None:
-        anchor_offset = 1 if prefix in {"dflash", "dflash2"} else 0
+        anchor_offset = 1 if prefix in {"dflash", "dflash2", "dflare"} else 0
         losses = _position_metric_series(raw_metrics, prefix, "loss_per_position")
         accuracies = _position_metric_series(
             raw_metrics, prefix, "accuracy_per_position"

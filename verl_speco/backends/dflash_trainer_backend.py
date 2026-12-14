@@ -342,6 +342,7 @@ class DFlashTrainingModel(nn.Module):
         lk_loss_type: str = "alpha",
         lk_hybrid_eta: float = 3.0,
         lk_chunk_size: int = 1024,
+        ce_chunk_size: int = 0,
         verifier_norm: torch.nn.Module | None = None,
         target_hidden_clip_value: float | None = None,
         vat_config: dict | None = None,
@@ -389,6 +390,7 @@ class DFlashTrainingModel(nn.Module):
                 f"got {lk_loss_type!r}"
             )
         self.lk_chunk_size = max(int(lk_chunk_size or 0), 0)
+        self.ce_chunk_size = max(int(ce_chunk_size or 0), 0)
         self.lk_hybrid_eta = float(lk_hybrid_eta)
         if not math.isfinite(self.lk_hybrid_eta) or self.lk_hybrid_eta < 0:
             raise ValueError(
@@ -470,8 +472,11 @@ class DFlashTrainingModel(nn.Module):
             self._tensor_template_cache[key] = cached
         return cached
 
+    def _effective_loss_decay_gamma(self) -> float | None:
+        return self.loss_decay_gamma
+
     def _cached_decay_weights(self, device: torch.device):
-        gamma = float(self.loss_decay_gamma or 0.0)
+        gamma = float(self._effective_loss_decay_gamma() or 0.0)
         key = ("decay_weights", self.block_size, gamma, device.type, device.index)
         cached = self._tensor_template_cache.get(key)
         if cached is None or cached.device != device:
@@ -481,6 +486,61 @@ class DFlashTrainingModel(nn.Module):
             cached = torch.exp(-(k - 1).clamp(min=0).float() / gamma)
             self._tensor_template_cache[key] = cached
         return cached
+
+    @staticmethod
+    def _ce_chunk_loss(
+        hidden_chunk: torch.Tensor,
+        target_chunk: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> torch.Tensor:
+        logits = F.linear(hidden_chunk, lm_head_weight)
+        return F.cross_entropy(logits, target_chunk, reduction="none")
+
+    def _chunked_full_vocab_ce(
+        self,
+        active_hidden: torch.Tensor,
+        active_targets: torch.Tensor,
+        lm_head_weight: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Compute full-vocab CE and top-1/top-5 indices in row chunks.
+
+        Avoids materializing ``[num_active, vocab_size]`` fp32 logits all at
+        once (crucial on 64 GB Ascend 910B when ``vocab_size ~ 152k``).
+        """
+        total = int(active_targets.numel())
+        chunk_size = self.ce_chunk_size
+        vocab_size = int(lm_head_weight.shape[0])
+        topk_k = min(5, vocab_size)
+        loss_chunks: list[torch.Tensor] = []
+        top1_chunks: list[torch.Tensor] = []
+        topk_chunks: list[torch.Tensor] = []
+        for start in range(0, total, chunk_size):
+            end = min(start + chunk_size, total)
+            h_chunk = active_hidden[start:end]
+            t_chunk = active_targets[start:end]
+            if torch.is_grad_enabled():
+                chunk_loss = checkpoint(
+                    self._ce_chunk_loss,
+                    h_chunk,
+                    t_chunk,
+                    lm_head_weight,
+                    use_reentrant=False,
+                )
+            else:
+                chunk_loss = self._ce_chunk_loss(h_chunk, t_chunk, lm_head_weight)
+            loss_chunks.append(chunk_loss)
+            with torch.no_grad():
+                logits_chunk = F.linear(h_chunk.detach(), lm_head_weight)
+                top1_chunks.append(torch.argmax(logits_chunk, dim=-1))
+                if topk_k > 1:
+                    topk_chunks.append(logits_chunk.topk(topk_k, dim=-1).indices)
+                else:
+                    topk_chunks.append(top1_chunks[-1].unsqueeze(-1))
+        return (
+            torch.cat(loss_chunks, dim=0),
+            torch.cat(top1_chunks, dim=0),
+            torch.cat(topk_chunks, dim=0),
+        )
 
     def _lk_chunk_terms(
         self,
@@ -783,11 +843,12 @@ class DFlashTrainingModel(nn.Module):
         binary_eval_mask = weight_mask.view(-1)
         base_loss_mask = weight_mask.clone()
 
+        effective_gamma = self._effective_loss_decay_gamma()
         if (
             self.opd_objective is None
             and self.vat_objective is None
-            and self.loss_decay_gamma is not None
-            and self.loss_decay_gamma > 0
+            and effective_gamma is not None
+            and effective_gamma > 0
         ):
             decay_weights = self._cached_decay_weights(device)
             weight_mask = weight_mask * decay_weights
@@ -811,7 +872,7 @@ class DFlashTrainingModel(nn.Module):
                 weight_mask,
                 observed,
                 rejected,
-                gamma=self.loss_decay_gamma if self.vat_objective is None else None,
+                gamma=effective_gamma if self.vat_objective is None else None,
             )
         flat_targets = target_ids.view(-1)
         flat_weights = weight_mask.view(-1)
@@ -878,6 +939,9 @@ class DFlashTrainingModel(nn.Module):
                 )
             flat_weights = weight_mask.reshape(-1)
             active_weights = flat_weights[active_mask]
+        active_logits = None
+        chunked_top1_ids = None
+        chunked_topk_ids = None
         if active_targets.numel() == 0:
             loss = flat_hidden[:0].sum()
         else:
@@ -889,6 +953,21 @@ class DFlashTrainingModel(nn.Module):
                 restricted_weight = lm_head_weight.index_select(0, restricted_vocab)
                 active_logits = F.linear(active_hidden, restricted_weight)
                 ce_targets = torch.searchsorted(restricted_vocab, active_targets)
+                active_loss = F.cross_entropy(
+                    active_logits, ce_targets, reduction="none"
+                )
+            elif (
+                self.vat_objective is None
+                and self.opd_objective is None
+                and self.ce_chunk_size > 0
+                and type(self)._auxiliary_loss is DFlashTrainingModel._auxiliary_loss
+                and int(active_targets.numel()) > self.ce_chunk_size
+            ):
+                active_loss, chunked_top1_ids, chunked_topk_ids = (
+                    self._chunked_full_vocab_ce(
+                        active_hidden, active_targets, lm_head_weight
+                    )
+                )
             else:
                 active_logits = (
                     vat_logits
@@ -896,7 +975,9 @@ class DFlashTrainingModel(nn.Module):
                     else F.linear(active_hidden, lm_head_weight)
                 )
                 ce_targets = active_targets
-            active_loss = F.cross_entropy(active_logits, ce_targets, reduction="none")
+                active_loss = F.cross_entropy(
+                    active_logits, ce_targets, reduction="none"
+                )
             finite_loss = torch.isfinite(active_loss)
             sanitized_rows = (~finite_loss).sum().to(dtype=torch.float32)
             active_loss = torch.where(
@@ -1037,12 +1118,17 @@ class DFlashTrainingModel(nn.Module):
             if active_targets.numel() > 0:
                 quality_mask = finite_loss
                 quality_token_count = quality_mask.float().sum()
-                if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+                if chunked_top1_ids is not None:
+                    active_top1_ids = chunked_top1_ids
+                    quality_topk = int(chunked_topk_ids.size(-1))
+                elif self.loss_mode in {"restricted_ce", "sampled_ce"}:
                     active_top1_ids = restricted_vocab[
                         torch.argmax(active_logits, dim=-1)
                     ]
+                    quality_topk = min(5, int(active_logits.size(-1)))
                 else:
                     active_top1_ids = torch.argmax(active_logits, dim=-1)
+                    quality_topk = min(5, int(active_logits.size(-1)))
                 active_pred_ids = active_top1_ids
                 correct[active_mask] = active_pred_ids == active_targets
                 if quality_mask.any():
@@ -1051,11 +1137,13 @@ class DFlashTrainingModel(nn.Module):
                         .float()
                         .sum()
                     )
-                    quality_topk = min(5, int(active_logits.size(-1)))
                     if quality_topk > 1:
-                        active_topk = active_logits.topk(quality_topk, dim=-1).indices
-                        if self.loss_mode in {"restricted_ce", "sampled_ce"}:
-                            active_topk = restricted_vocab[active_topk]
+                        if chunked_topk_ids is not None:
+                            active_topk = chunked_topk_ids
+                        else:
+                            active_topk = active_logits.topk(quality_topk, dim=-1).indices
+                            if self.loss_mode in {"restricted_ce", "sampled_ce"}:
+                                active_topk = restricted_vocab[active_topk]
                         top5_correct_count = (
                             (
                                 active_topk[quality_mask]
@@ -1759,11 +1847,15 @@ class DFlashTrainerBackend:
             param.requires_grad_(False)
         return target_lm_head
 
+    def _max_window(self) -> int:
+        return int(self.config.rollout.drafter.training.get("dflash_max_window", 512))
+
+    def _opd_block_size(self) -> int:
+        return int(self.config.rollout.drafter.training.get("dflash_block_size", 16))
+
     def preprocess_individual_items(self, items, device, model_config):
         res = {"ids": [], "h_states": [], "masks": [], "target_last_h_states": []}
-        max_window = int(
-            self.config.rollout.drafter.training.get("dflash_max_window", 512)
-        )
+        max_window = self._max_window()
         pad_id = int(getattr(model_config, "pad_token_id", 0) or 0)
         h_dim = int(
             getattr(model_config, "target_hidden_size", model_config.hidden_size)
@@ -1856,12 +1948,7 @@ class DFlashTrainerBackend:
                         start=start,
                         end=end,
                         layout="dflash",
-                        capacity=int(
-                            self.config.rollout.drafter.training.get(
-                                "dflash_block_size", 16
-                            )
-                        )
-                        - 1,
+                        capacity=self._opd_block_size() - 1,
                         device=device,
                     )
                 )

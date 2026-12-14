@@ -327,10 +327,11 @@ def _minimum_response_feature_rows(training_cfg: Mapping[str, Any]) -> int:
     algorithm = str(training_cfg.get("speculative_algorithm", "")).strip().upper()
     if algorithm in ("DSPARK", "DSV4_DSPARK"):
         return 2
-    if algorithm == "DFLASH":
-        block_size = int(training_cfg.get("dflash_block_size", 16))
+    if algorithm in {"DFLASH", "DFLARE"}:
+        block_size_key = f"{algorithm.lower()}_block_size"
+        block_size = int(training_cfg.get(block_size_key, 16))
         if block_size < 2:
-            raise ValueError("dflash_block_size must be at least 2 for training")
+            raise ValueError(f"{block_size_key} must be at least 2 for training")
         return block_size
     return 1
 
@@ -339,11 +340,16 @@ def standalone_token_config(producer_cfg, training_cfg):
     """Keep saved features under the same supervision constraints as live features."""
     algorithm = str(training_cfg["speculative_algorithm"]).strip().upper()
     config = dict(producer_cfg)
-    config["response_feature_budget"] = algorithm in {"DFLASH", "DSPARK", "DSV4_DSPARK"}
+    config["response_feature_budget"] = algorithm in {
+        "DFLASH",
+        "DFLARE",
+        "DSPARK",
+        "DSV4_DSPARK",
+    }
     config["min_feature_rows"] = 3 if algorithm == "EAGLE3" else 1
     config["min_response_feature_rows"] = _minimum_response_feature_rows(training_cfg)
     config["response_block_size"] = (
-        config["min_response_feature_rows"] if algorithm == "DFLASH" else 0
+        config["min_response_feature_rows"] if algorithm in {"DFLASH", "DFLARE"} else 0
     )
     config["preserve_prompt_context"] = config["response_feature_budget"] and bool(
         training_cfg.get("preserve_prompt_hidden_states", True)
@@ -592,9 +598,9 @@ async def _publish_saved_hidden(
             "saved_hidden requires scheduler reference publication with a positive batch size"
         )
     algorithm = str(training_cfg["speculative_algorithm"]).upper()
-    if algorithm not in {"DSPARK", "DFLASH", "EAGLE3"}:
+    if algorithm not in {"DSPARK", "DFLASH", "DFLARE", "EAGLE3"}:
         raise ValueError(
-            "saved_hidden supports DSPARK, DFLASH and EAGLE3 reference training"
+            "saved_hidden supports DSPARK, DFLASH, DFLARE and EAGLE3 reference training"
         )
     if training_cfg.get("use_logits", False):
         raise ValueError(
@@ -671,7 +677,7 @@ async def _publish_saved_hidden(
         if (
             supervised < minimum
             or len(positions) < (3 if algorithm == "EAGLE3" else 1)
-            or (algorithm == "DFLASH" and len(positions) <= minimum)
+            or (algorithm in {"DFLASH", "DFLARE"} and len(positions) <= minimum)
         ):
             logger.info(
                 "Skipping saved hidden sample %s: insufficient training rows",

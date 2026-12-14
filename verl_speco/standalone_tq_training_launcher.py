@@ -81,6 +81,9 @@ _DSPARK_CONFIDENCE_LOSS_ALPHA_KEY = (
 _DFLASH_LK_LOSS_ALPHA_KEY = (
     "actor_rollout_ref.rollout.drafter.training.dflash_lk_loss_alpha"
 )
+_DFLARE_LK_LOSS_ALPHA_KEY = (
+    "actor_rollout_ref.rollout.drafter.training.dflare_lk_loss_alpha"
+)
 _DSPARK_LK_LOSS_ALPHA_KEY = (
     "actor_rollout_ref.rollout.drafter.training.dspark_lk_loss_alpha"
 )
@@ -90,6 +93,7 @@ _DSPARK_CE_TARGET_SOURCE_KEY = (
 _ALGORITHM_TARGET_LAYER_IDS_KEYS = {
     "EAGLE3": "actor_rollout_ref.rollout.drafter.training.eagle3_target_layer_ids",
     "DFLASH": "actor_rollout_ref.rollout.drafter.training.dflash_target_layer_ids",
+    "DFLARE": "actor_rollout_ref.rollout.drafter.training.dflare_target_layer_ids",
     "DSPARK": "actor_rollout_ref.rollout.drafter.training.dspark_target_layer_ids",
     "DSV4_DSPARK": "actor_rollout_ref.rollout.drafter.training.dsv4_dspark_target_layer_ids",
     "DOMINO": "actor_rollout_ref.rollout.drafter.training.domino_target_layer_ids",
@@ -920,9 +924,9 @@ def build_pipeline_commands(
             resolve_checkpoint_path,
         )
 
-        if config.algorithm not in {"DSPARK", "DFLASH", "EAGLE3"}:
+        if config.algorithm not in {"DSPARK", "DFLASH", "DFLARE", "EAGLE3"}:
             raise ValueError(
-                "saved_hidden supports DSPARK, DFLASH and EAGLE3 reference training"
+                "saved_hidden supports DSPARK, DFLASH, DFLARE and EAGLE3 reference training"
             )
         use_logits = (
             _find_override(
@@ -1011,12 +1015,23 @@ def build_pipeline_commands(
         # extract_hidden_states uses the model's layer-output convention. Qwen3-4B/8B
         # have 36 transformer layers; the default DSpark auxiliary selection ends at
         # 33 and requests the final layer output as 36.
-        final_layer_id = _target_final_layer_id(
-            config.model_path, config.vllm_aux_hidden_state_layer_ids
+        dflare_lk_override = float(
+            _strip_quotes(
+                _find_override(
+                    training_args, _DFLARE_LK_LOSS_ALPHA_KEY, normalize_key=True
+                )
+                or "0.0"
+            )
         )
-        capture_layer_ids = _vllm_capture_layer_ids(
-            config.vllm_aux_hidden_state_layer_ids, final_layer_id
-        )
+        if config.algorithm == "DFLARE" and dflare_lk_override <= 0.0:
+            capture_layer_ids = list(config.vllm_aux_hidden_state_layer_ids)
+        else:
+            final_layer_id = _target_final_layer_id(
+                config.model_path, config.vllm_aux_hidden_state_layer_ids
+            )
+            capture_layer_ids = _vllm_capture_layer_ids(
+                config.vllm_aux_hidden_state_layer_ids, final_layer_id
+            )
         speculative_config = {
             "method": "extract_hidden_states",
             "num_speculative_tokens": 1,
@@ -1068,14 +1083,19 @@ def build_pipeline_commands(
                 f"{_PRODUCER_PREFIX} in speco_base.yaml"
             )
         producer_tuning_overrides.append(item)
+    block_size_key = (
+        "actor_rollout_ref.rollout.drafter.training.dflare_block_size"
+        if config.algorithm == "DFLARE"
+        else "actor_rollout_ref.rollout.drafter.training.dflash_block_size"
+    )
     producer_overrides = [
         f"{_DATA_SOURCE_KEY}={config.data_source}",
         f"{_ALGORITHM_KEY}={config.algorithm}",
-        "actor_rollout_ref.rollout.drafter.training.dflash_block_size="
+        f"{block_size_key}="
         + (
             _find_override(
                 training_args,
-                "actor_rollout_ref.rollout.drafter.training.dflash_block_size",
+                block_size_key,
                 normalize_key=True,
             )
             or "16"
@@ -1192,6 +1212,10 @@ def build_pipeline_commands(
         _find_override(training_args, _DFLASH_LK_LOSS_ALPHA_KEY, normalize_key=True)
         or "0.0"
     )
+    dflare_lk_loss_alpha = _strip_quotes(
+        _find_override(training_args, _DFLARE_LK_LOSS_ALPHA_KEY, normalize_key=True)
+        or "0.0"
+    )
     ce_target_source = _strip_quotes(
         _find_override(training_args, _DSPARK_CE_TARGET_SOURCE_KEY, normalize_key=True)
         or "labels"
@@ -1202,6 +1226,7 @@ def build_pipeline_commands(
             f"{_DSPARK_CONFIDENCE_LOSS_ALPHA_KEY}={dspark_confidence_loss_alpha}",
             f"{_DSPARK_LK_LOSS_ALPHA_KEY}={dspark_lk_loss_alpha}",
             f"{_DFLASH_LK_LOSS_ALPHA_KEY}={dflash_lk_loss_alpha}",
+            f"{_DFLARE_LK_LOSS_ALPHA_KEY}={dflare_lk_loss_alpha}",
             f"{_DSPARK_CE_TARGET_SOURCE_KEY}={ce_target_source}",
         ]
     )
@@ -1211,6 +1236,7 @@ def build_pipeline_commands(
             "dspark_l1_loss_alpha": float(dspark_l1_loss_alpha),
             "dspark_lk_loss_alpha": float(dspark_lk_loss_alpha),
             "dflash_lk_loss_alpha": float(dflash_lk_loss_alpha),
+            "dflare_lk_loss_alpha": float(dflare_lk_loss_alpha),
             "dspark_confidence_loss_alpha": float(dspark_confidence_loss_alpha),
             "ce_target_source": ce_target_source,
         },
@@ -1263,10 +1289,9 @@ def build_pipeline_commands(
             f"{_TQ_PREFIX}.expected_feature.hidden_dtype={hidden_dtype}",
         ]
     )
-    if config.data_source == "saved_hidden" and config.algorithm in {
-        "DSPARK",
-        "DFLASH",
-    }:
+    if config.algorithm == "DFLARE" or (
+        config.data_source == "saved_hidden" and config.algorithm in {"DSPARK", "DFLASH"}
+    ):
         count_key = f"actor_rollout_ref.rollout.drafter.training.{config.algorithm.lower()}_num_target_layers"
         explicit_count = _find_override(training_args, count_key, normalize_key=True)
         if explicit_count is not None and int(_strip_quotes(explicit_count)) != len(

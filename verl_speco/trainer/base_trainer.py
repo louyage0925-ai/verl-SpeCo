@@ -1210,6 +1210,7 @@ class DrafterBaseTrainer:
         return getattr(getattr(self, "backend", None), "model_type", None) in {
             "dflash",
             "dflash2",
+            "dflare",
             "dspark",
             "dsv4_dspark",
             "domino",
@@ -1236,7 +1237,14 @@ class DrafterBaseTrainer:
 
     def _block_drafter_metric_prefix(self) -> str:
         model_type = str(getattr(self.backend, "model_type", "dflash") or "dflash")
-        if model_type in {"dspark", "dsv4_dspark", "domino", "eagle3", "dflash2"}:
+        if model_type in {
+            "dspark",
+            "dsv4_dspark",
+            "domino",
+            "eagle3",
+            "dflash2",
+            "dflare",
+        }:
             return model_type
         return "dflash"
 
@@ -1410,6 +1418,16 @@ class DrafterBaseTrainer:
             metrics[f"{prefix}/confidence_pred_mean"] = (
                 sums.get(f"{prefix}/confidence_pred_mean_sum", 0.0) / confidence_tokens
             )
+        dflare_metric_count = sums.get(f"{prefix}/dflare_metric_count", 0.0)
+        if dflare_metric_count > 0:
+            if f"{prefix}/decay_gamma" in sums:
+                metrics[f"{prefix}/decay_gamma"] = (
+                    sums[f"{prefix}/decay_gamma"] / dflare_metric_count
+                )
+            if f"{prefix}/fusion_entropy_mean" in sums:
+                metrics[f"{prefix}/fusion_entropy_mean"] = (
+                    sums[f"{prefix}/fusion_entropy_mean"] / dflare_metric_count
+                )
         for key in (
             f"{prefix}/valid_token_count",
             f"{prefix}/weighted_token_count",
@@ -1538,6 +1556,10 @@ class DrafterBaseTrainer:
             "masked_rows": f"{prefix}/masked_rows",
             "sampled_vocab_size": f"{prefix}/sampled_vocab_size",
             "loss_mode_id": f"{prefix}/loss_mode_id",
+            # DFlare progressive gamma & adaptive fusion diagnostics.
+            "decay_gamma": f"{prefix}/decay_gamma",
+            "fusion_entropy_mean": f"{prefix}/fusion_entropy_mean",
+            "dflare_metric_count": f"{prefix}/dflare_metric_count",
         }
         for key in (*_VAT_METRIC_KEYS, "batch_count"):
             scalar_keys[f"vat/{key}"] = f"{prefix}/vat/{key}"
@@ -1752,7 +1774,15 @@ class DrafterBaseTrainer:
         pending_target_weight = self._pending_target_lm_head_weight
         if (
             getattr(self.backend, "model_type", None)
-            in {"eagle3", "dflash", "dflash2", "dspark", "dsv4_dspark", "domino"}
+            in {
+                "eagle3",
+                "dflash",
+                "dflash2",
+                "dflare",
+                "dspark",
+                "dsv4_dspark",
+                "domino",
+            }
             and torch.is_tensor(pending_target_weight)
             and pending_target_weight.dim() == 2
         ):
@@ -5767,7 +5797,7 @@ class DrafterBaseTrainer:
             self.config.rollout.drafter.training.get("lk_temperature", 1.0) or 1.0
         )
         block_distribution_loss_enabled = (
-            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash"}
+            self.backend.model_type in {"dspark", "dsv4_dspark", "dflash", "dflare"}
             and resolve_drafter_hidden_states_layout(
                 self.backend.model_type.upper(), self.config.rollout.drafter.training
             )
@@ -6485,7 +6515,7 @@ class DrafterBaseTrainer:
                 device=dev,
             )
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflare", "dspark", "dsv4_dspark"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -6516,7 +6546,7 @@ class DrafterBaseTrainer:
             peagle_last_hidden_states = batch["last_hidden_states"]
             peagle_seq_lengths = batch["seq_lengths"]
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflare", "dspark", "dsv4_dspark"}
             and "target_last_hidden_states" in batch
         ):
             target_last_hidden_states = batch["target_last_hidden_states"]
@@ -6563,7 +6593,8 @@ class DrafterBaseTrainer:
                                 target_logz, (0, pad_size), value=0.0
                             )
                 elif (
-                    self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                    self.backend.model_type
+                    in {"dflash", "dflare", "dspark", "dsv4_dspark"}
                     and "target_last_hidden_states" in batch
                 ):
                     target_last_hidden_states = torch.nn.functional.pad(
@@ -6588,7 +6619,7 @@ class DrafterBaseTrainer:
                             target_logz, dim=1, padding=False
                         )
             elif (
-                self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+                self.backend.model_type in {"dflash", "dflare", "dspark", "dsv4_dspark"}
                 and "target_last_hidden_states" in batch
             ):
                 target_last_hidden_states = slice_input_tensor(
@@ -6625,7 +6656,7 @@ class DrafterBaseTrainer:
             batch["last_hidden_states"] = peagle_last_hidden_states
             batch["seq_lengths"] = peagle_seq_lengths
         elif (
-            self.backend.model_type in {"dflash", "dspark", "dsv4_dspark"}
+            self.backend.model_type in {"dflash", "dflare", "dspark", "dsv4_dspark"}
             and target_last_hidden_state_chunks
         ):
             batch["target_last_hidden_states"] = target_last_hidden_states
@@ -7705,6 +7736,7 @@ class DrafterBaseTrainer:
             "dspark",
             "dsv4_dspark",
             "dflash2",
+            "dflare",
         } and getattr(self.backend, "enable_standalone_training_metrics", False):
             # Log the actual globally reduced optimization objective, including
             # the backend's CE/L1 weights and token normalization.
@@ -7779,6 +7811,9 @@ class DrafterBaseTrainer:
         if self.lr_scheduler is not None:
             self.lr_scheduler.step()
         self.optimizer_steps_total += 1
+        on_optimizer_step = getattr(self.backend, "on_optimizer_step", None)
+        if callable(on_optimizer_step):
+            on_optimizer_step(self.model, self.optimizer_steps_total)
         self._last_optimizer_valid_tokens = int(self._current_accumulation_valid_tokens)
         self.optimizer.zero_grad(set_to_none=True)
         self.record_training_timing(

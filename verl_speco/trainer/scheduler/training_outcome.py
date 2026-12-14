@@ -429,7 +429,7 @@ class TrainingOutcome:
         # historical synchronous-training reporting contract.
         block_drafter_quality_metric_keys = {
             f"{prefix}/{metric_name}"
-            for prefix in ("dflash", "dspark", "eagle3")
+            for prefix in ("dflash", "dflare", "dspark", "eagle3")
             for metric_name in (
                 "accuracy",
                 "ce_loss",
@@ -437,6 +437,8 @@ class TrainingOutcome:
                 "lk_loss",
                 "top1_acc",
                 "top5_acc",
+                "decay_gamma",
+                "fusion_entropy_mean",
                 "lk/acceptance",
                 "lk/kl_weight",
                 "lk/forward_kl",
@@ -445,7 +447,7 @@ class TrainingOutcome:
         }
         block_drafter_position_metric_prefixes = tuple(
             f"{prefix}/{metric_name}/"
-            for prefix in ("dflash", "dspark", "eagle3")
+            for prefix in ("dflash", "dflare", "dspark", "eagle3")
             for metric_name in ("accuracy_per_position", "loss_per_position")
         )
         for result in normalized_results:
