@@ -36,6 +36,28 @@ TRAIN_FILE=${TRAIN_FILE:-/path/to/train_file}
 TEST_FILE=${TEST_FILE:-/path/to/test_file}
 DRAFTER_PATH=${DRAFTER_PATH:-/path/to/dflare-drafter-checkpoint}
 
+# Set DFLARE_FULL_SEQUENCE=1 for paper-faithful full-sequence collection and
+# uniform random anchor sampling across the full response (no 512-token crop).
+DFLARE_FULL_SEQUENCE=${DFLARE_FULL_SEQUENCE:-0}
+if [[ "${DFLARE_FULL_SEQUENCE}" == "1" ]]; then
+    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-full}
+    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
+    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-512}
+    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-0}
+    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
+    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
+else
+    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-front}
+    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-512}
+    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-64}
+    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-16384}
+    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-false}
+    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
+fi
+HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE:-512}
+HIDDEN_STATE_MIN_RESPONSE_TOKENS=${HIDDEN_STATE_MIN_RESPONSE_TOKENS:-null}
+HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-null}
+
 PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
     algorithm.adv_estimator=grpo \
     ray_kwargs.ray_init.num_cpus=${ray_num_cpus} \
@@ -88,12 +110,19 @@ PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
     actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=True \
     actor_rollout_ref.rollout.drafter.training.old_logprob_hidden_capture_impl=forward_hook \
     actor_rollout_ref.rollout.drafter.training.dflare_block_size=16 \
-    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=64 \
+    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS} \
     actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=7 \
     actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=9 \
     actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=fixed \
     actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=7.0 \
-    actor_rollout_ref.rollout.drafter.training.dflare_max_window=512 \
+    actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW} \
+    actor_rollout_ref.rollout.drafter.training.hidden_state_window_mode=${HIDDEN_STATE_WINDOW_MODE} \
+    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE} \
+    actor_rollout_ref.rollout.drafter.training.hidden_state_min_response_tokens=${HIDDEN_STATE_MIN_RESPONSE_TOKENS} \
+    actor_rollout_ref.rollout.drafter.training.hidden_state_max_tokens_per_sample=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE} \
+    actor_rollout_ref.rollout.drafter.training.max_collect_tokens_per_step_per_replica=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA} \
+    actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE} \
+    actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN} \
     actor_rollout_ref.rollout.drafter.rollout.spec_steps=1 \
     actor_rollout_ref.rollout.drafter.rollout.spec_topk=1 \
     actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=15 \

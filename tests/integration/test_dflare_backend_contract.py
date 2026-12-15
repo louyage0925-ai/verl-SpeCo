@@ -442,3 +442,172 @@ def test_dflare_auto_config_and_factory_registration(tmp_path) -> None:
     assert loaded.num_hidden_layers == 7
     assert loaded.num_context_layers == 9
     assert loaded.target_layer_ids == [1, 5, 9, 13, 17, 21, 25, 29, 33]
+
+
+def test_dflare_max_window_zero_and_none_keep_full_sequence() -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("transformers")
+    from verl_speco.backends.dflare_trainer_backend import DFlareTrainingModel
+    from verl_speco.models.dflare import DFlareDraftModel
+
+    cfg = _tiny_dflare_config(max_position_embeddings=256)
+    prompt_len = 24
+    response_len = 72
+    total_len = prompt_len + response_len
+    input_ids = torch.arange(total_len, dtype=torch.long) % cfg.vocab_size
+    hidden_states = torch.randn(total_len - 1, cfg.hidden_size * cfg.num_context_layers)
+    loss_mask = torch.cat([torch.zeros(prompt_len), torch.ones(response_len)])
+    item = {
+        "input_ids": input_ids,
+        "hidden_states": hidden_states,
+        "loss_mask": loss_mask,
+        "hidden_states_layout": "dflash_aux",
+    }
+
+    for disabled_window in (0, None):
+        backend = _dflare_backend(
+            dflare_max_window=disabled_window, dflash_max_window=32
+        )
+        assert backend._max_window() is None
+        preprocessed = backend.preprocess_individual_items(
+            [item], torch.device("cpu"), cfg
+        )
+        assert int(preprocessed["ids"][0].size(0)) == total_len
+        assert int(preprocessed["h_states"][0].size(0)) == total_len - 1
+        assert int(preprocessed["masks"][0].size(0)) == total_len
+        assert float(preprocessed["masks"][0][:prompt_len].sum().item()) == 0.0
+        assert float(preprocessed["masks"][0][prompt_len:].sum().item()) == float(
+            response_len
+        )
+
+    # Positive dflare_max_window still crops around first response token.
+    cropped_backend = _dflare_backend(dflare_max_window=32)
+    assert cropped_backend._max_window() == 32
+    cropped = cropped_backend.preprocess_individual_items(
+        [item], torch.device("cpu"), cfg
+    )
+    assert int(cropped["ids"][0].size(0)) == 32
+    assert int(cropped["h_states"][0].size(0)) == 32
+
+    # Negative dflare_max_window fails closed.
+    bad_backend = _dflare_backend(dflare_max_window=-4)
+    with pytest.raises(ValueError, match="dflare_max_window must be non-negative"):
+        bad_backend._max_window()
+
+    # Full-sequence anchor sampling covers tail positions well past the prompt.
+    torch.manual_seed(123)
+    draft = DFlareDraftModel(cfg)
+    wrapper = DFlareTrainingModel(draft_model=draft, block_size=4, num_anchors=32)
+    anchors, keep = wrapper._sample_anchor_positions(
+        total_len, loss_mask.unsqueeze(0), torch.device("cpu")
+    )
+    valid_anchors = anchors[keep]
+    assert int(valid_anchors.min().item()) >= prompt_len
+    assert int(valid_anchors.max().item()) <= total_len - 4
+    assert int(valid_anchors.max().item()) > prompt_len + (response_len // 2)
+
+
+def test_dflare_oldlogprob_sparse_capture_sp1_preserves_variable_length_rows(
+    monkeypatch,
+) -> None:
+    import sys
+    import types
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    from verl_speco.integration import oldlogprob_runtime as runtime
+
+    for name in (
+        "verl",
+        "verl.utils",
+        "verl.utils.tensordict_utils",
+        "verl.utils.dataset",
+        "verl.utils.dataset.dataset_utils",
+    ):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setattr(
+        sys.modules["verl.utils.tensordict_utils"],
+        "get_non_tensor_data",
+        lambda data, key, default=None: data.get(key, default),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sys.modules["verl.utils.dataset.dataset_utils"],
+        "DatasetPadMode",
+        SimpleNamespace(NO_PADDING="no_padding"),
+        raising=False,
+    )
+    monkeypatch.setattr(runtime, "_BATCH_POSTPROCESS_PATCHED", True)
+    monkeypatch.setattr(runtime, "_POSTPROCESS_PATCHED", True)
+
+    stored = {}
+
+    def fake_put(value):
+        key = f"ref-{len(stored)}"
+        stored[key] = value
+        return key
+
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(put=fake_put))
+
+    # 3 samples with variable lengths (6, 4, 10); sample 1 is not collected.
+    offsets = torch.tensor([0, 6, 10, 20], dtype=torch.long)
+    positions = torch.zeros((3, 9), dtype=torch.long)
+    pos_mask = torch.zeros((3, 9), dtype=torch.bool)
+    positions[0, :5] = torch.arange(5)
+    pos_mask[0, :5] = True
+    positions[2, :9] = torch.arange(9)
+    pos_mask[2, :9] = True
+    collect_mask = torch.tensor([True, False, True], dtype=torch.bool)
+
+    micro_batch = {
+        "input_ids": SimpleNamespace(
+            offsets=lambda: offsets, values=lambda: torch.zeros(20, dtype=torch.long)
+        ),
+        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: collect_mask,
+        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: positions,
+        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: pos_mask,
+        runtime.OLD_LOGPROB_OWNER_RANK_KEY: torch.tensor([0, -1, 0], dtype=torch.long),
+        runtime.OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY: True,
+        runtime.OLD_LOGPROB_SPARSE_CAPTURE_KEY: True,
+    }
+    context = runtime._build_selection_context(
+        SimpleNamespace(use_ulysses_sp=False, ulysses_sequence_parallel_size=1),
+        {"pad_size": 0},
+        micro_batch,
+    )
+    assert context["sparse_sp_merge"] is False
+    assert context["sparse_capture"] is True
+
+    layer0 = torch.arange(20 * 2, dtype=torch.float32).reshape(20, 2)
+    layer1 = layer0 + 1000.0
+    selected, owner_mask = runtime._select_and_merge_concatenated_hidden(
+        context, [layer0, layer1]
+    )
+    assert runtime._is_sparse_selected(selected)
+    assert owner_mask is None
+    assert selected["rows"].shape == (14, 4)
+
+    exported = runtime._put_oldlogprob_hidden_refs(
+        {runtime.OLD_LOGPROB_HIDDEN_STATES_KEY: selected}, micro_batch
+    )
+    metas = exported[runtime.OLD_LOGPROB_HIDDEN_REF_META_KEY]
+    refs = exported[runtime.OLD_LOGPROB_HIDDEN_REFS_KEY]
+    assert metas[1] is None and refs[1] is None
+
+    from verl_speco.integration.tensor_wire import decode_cpu_tensors
+
+    for batch_idx, (seq_offset, length) in ((0, (0, 5)), (2, (10, 9))):
+        meta = metas[batch_idx]
+        payload = decode_cpu_tensors(stored[refs[batch_idx]])
+        tensor = payload["hidden"] if isinstance(payload, dict) else payload
+        actual = tensor[meta["chunk_start"] : meta["chunk_start"] + meta["chunk_length"]]
+        expected = torch.cat(
+            [
+                layer0[seq_offset : seq_offset + length],
+                layer1[seq_offset : seq_offset + length],
+            ],
+            dim=-1,
+        )
+        assert actual.shape == (length, 4)
+        torch.testing.assert_close(actual, expected)

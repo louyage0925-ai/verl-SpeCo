@@ -193,13 +193,13 @@ class DFlareTrainerBackend(DFlashTrainerBackend):
             return value
         return training_cfg.get(dflash_key, default)
 
-    def _max_window(self) -> int:
+    def _max_window(self) -> int | None:
         training_cfg = self.config.rollout.drafter.training
-        return int(
-            self._training_value(
-                training_cfg, "dflare_max_window", "dflash_max_window", 512
-            )
-        )
+        if "dflare_max_window" in training_cfg:
+            raw_max_window = training_cfg.get("dflare_max_window", None)
+            return self._normalize_max_window(raw_max_window, "dflare_max_window")
+        raw_max_window = training_cfg.get("dflash_max_window", 512)
+        return self._normalize_max_window(raw_max_window, "dflash_max_window")
 
     def _opd_block_size(self) -> int:
         training_cfg = self.config.rollout.drafter.training

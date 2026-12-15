@@ -2103,3 +2103,143 @@ def test_dspark_hard_sample_ratio_matrix(candidate, sample, expected_hard):
         assert torch.equal(batch.batch[key], value)
     if candidate:
         assert int(plan["collect_mask"][80:].sum()) > 0
+
+
+def test_oldlogprob_collect_plan_full_sequence_mode_variable_lengths_and_collection() -> (
+    None
+):
+    trainer = _trainer(
+        {
+            "collect_hidden_states_from_old_logprob": True,
+            "collect_interval_steps": 1,
+            "training_interval_steps": 1,
+            "hidden_state_window_mode": "full",
+            "hidden_state_window_tokens_per_sample": 0,
+            "dflare_block_size": 16,
+            "max_collect_samples_per_step_per_replica": 16,
+            "max_collect_tokens_per_step_per_replica": 0,
+        },
+        step=3,
+    )
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DFLARE"
+    trainer.config.actor_rollout_ref.actor.strategy = "fsdp2"
+    trainer._speco_online_enabled = lambda: True
+    trainer._speco_owner_bucket_count = lambda: 1
+    trainer._speco_dispatch_bucket_count = lambda: None
+
+    # 3 samples:
+    #   0: prompt=4, response=15 -> skipped (< dflare_block_size=16)
+    #   1: prompt=4, response=16 -> kept, hidden_rows = 4 + 16 - 1 = 19 (0..18)
+    #   2: prompt=6, response=40 -> kept, hidden_rows = 6 + 40 - 1 = 45 (0..44)
+    prompt_width, response_width = 6, 40
+    prompts = torch.arange(1, 3 * prompt_width + 1, dtype=torch.long).reshape(
+        3, prompt_width
+    )
+    responses = torch.arange(100, 100 + 3 * response_width, dtype=torch.long).reshape(
+        3, response_width
+    )
+    attention_mask = torch.zeros((3, prompt_width + response_width), dtype=torch.long)
+    response_mask = torch.zeros((3, response_width), dtype=torch.long)
+    for idx, (p_len, r_len) in enumerate(((4, 15), (4, 16), (6, 40))):
+        attention_mask[idx, prompt_width - p_len : prompt_width] = 1
+        attention_mask[idx, prompt_width : prompt_width + r_len] = 1
+        response_mask[idx, :r_len] = 1
+
+    batch = SimpleNamespace(
+        batch={
+            "prompts": prompts,
+            "responses": responses,
+            "attention_mask": attention_mask,
+            "response_mask": response_mask,
+        }
+    )
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    assert plan["window_mode"] == "full"
+    assert plan["selected_count"] == 2
+    assert trainer._speco_last_oldlogprob_short_response_skipped == 1
+    assert plan["collect_mask"].tolist() == [False, True, True]
+    assert plan["hidden_rows"] == 45
+    assert plan["hidden_positions"].shape == (3, 45)
+    assert plan["hidden_position_mask"].shape == (3, 45)
+    assert int(plan["hidden_position_mask"][0].sum().item()) == 0
+    assert int(plan["hidden_position_mask"][1].sum().item()) == 19
+    assert int(plan["hidden_position_mask"][2].sum().item()) == 45
+    assert plan["hidden_positions"][1, :19].tolist() == list(range(19))
+    assert plan["hidden_positions"][2, :45].tolist() == list(range(45))
+    assert plan["owner_token_counts"] == [19 + 45]
+
+    captured = {}
+    trainer._speco_execute_collection = lambda _plan, payload: (
+        captured.setdefault("payload", payload) or SimpleNamespace(collected_samples=2)
+    )
+    dense_hidden = torch.arange(3 * 45 * 2, dtype=torch.float32).reshape(3, 45, 2)
+    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: dense_hidden}
+    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 2
+
+    collected_samples = captured["payload"].buckets[0]
+    assert len(collected_samples) == 2
+    assert collected_samples[0]["hidden_positions"].tolist() == [list(range(19))]
+    assert collected_samples[0]["hidden_position_start"] == 0
+    assert collected_samples[0]["hidden_position_end"] == 19
+    assert collected_samples[0]["hidden_states"].shape == (1, 19, 2)
+    assert collected_samples[0]["input_ids"].shape == (1, 20)
+    assert collected_samples[1]["hidden_positions"].tolist() == [list(range(45))]
+    assert collected_samples[1]["hidden_position_start"] == 0
+    assert collected_samples[1]["hidden_position_end"] == 45
+    assert collected_samples[1]["hidden_states"].shape == (1, 45, 2)
+    assert collected_samples[1]["input_ids"].shape == (1, 46)
+
+
+def test_oldlogprob_collect_plan_full_mode_dynamic_token_budget_and_cap() -> None:
+    trainer = _trainer(
+        {
+            "collect_hidden_states_from_old_logprob": True,
+            "collect_interval_steps": 1,
+            "training_interval_steps": 1,
+            "hidden_state_window_mode": "full",
+            "dflare_block_size": 8,
+            "hidden_state_max_tokens_per_sample": 30,
+            "max_collect_samples_per_step_per_replica": 4,
+            "max_collect_tokens_per_step_per_replica": 50,
+        },
+        step=4,
+    )
+    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DFLARE"
+    trainer.config.actor_rollout_ref.actor.strategy = "fsdp2"
+    trainer._speco_online_enabled = lambda: True
+    trainer._speco_owner_bucket_count = lambda: 1
+
+    # 3 samples:
+    #   0: prompt=5, response=40 -> capped to 30 total -> 29 hidden rows (admitted: 29/50)
+    #   1: prompt=5, response=15 -> 20 total -> 19 hidden rows (admitted: 48/50)
+    #   2: prompt=5, response=15 -> 20 total -> 19 hidden rows (rejected: 48+19 > 50)
+    batch = SimpleNamespace(
+        batch={
+            "prompts": torch.ones((3, 5), dtype=torch.long),
+            "responses": torch.ones((3, 40), dtype=torch.long),
+            "attention_mask": torch.tensor(
+                [
+                    [1] * 5 + [1] * 40,
+                    [1] * 5 + [1] * 15 + [0] * 25,
+                    [1] * 5 + [1] * 15 + [0] * 25,
+                ],
+                dtype=torch.long,
+            ),
+            "response_mask": torch.tensor(
+                [
+                    [1] * 40,
+                    [1] * 15 + [0] * 25,
+                    [1] * 15 + [0] * 25,
+                ],
+                dtype=torch.long,
+            ),
+        }
+    )
+    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
+    assert plan is not None
+    assert plan["collect_mask"].tolist() == [True, True, False]
+    assert plan["hidden_rows"] == 29
+    assert int(plan["hidden_position_mask"][0].sum().item()) == 29
+    assert int(plan["hidden_position_mask"][1].sum().item()) == 19
+    assert plan["owner_token_counts"] == [48]

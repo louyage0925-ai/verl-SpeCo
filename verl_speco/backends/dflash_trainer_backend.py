@@ -1847,8 +1847,22 @@ class DFlashTrainerBackend:
             param.requires_grad_(False)
         return target_lm_head
 
-    def _max_window(self) -> int:
-        return int(self.config.rollout.drafter.training.get("dflash_max_window", 512))
+    @staticmethod
+    def _normalize_max_window(raw_max_window, key_name: str) -> int | None:
+        if raw_max_window is None or str(raw_max_window).strip() == "":
+            return None
+        max_window = int(raw_max_window)
+        if max_window < 0:
+            raise ValueError(f"{key_name} must be non-negative")
+        if max_window == 0:
+            return None
+        return max_window
+
+    def _max_window(self) -> int | None:
+        raw_max_window = self.config.rollout.drafter.training.get(
+            "dflash_max_window", 512
+        )
+        return self._normalize_max_window(raw_max_window, "dflash_max_window")
 
     def _opd_block_size(self) -> int:
         return int(self.config.rollout.drafter.training.get("dflash_block_size", 16))
@@ -1927,17 +1941,20 @@ class DFlashTrainerBackend:
                 int(item_loss_mask.size(0)),
                 "DFlash",
             )
-            nonzero = torch.nonzero(item_loss_mask)
-            if nonzero.numel() > 0:
-                r_start = nonzero[0, 0]
-                start = torch.clamp(
-                    r_start - (max_window // 2),
-                    min=0,
-                    max=max(0, ids.size(0) - max_window),
-                ).item()
-                end = min(start + max_window, ids.size(0))
+            if max_window is None:
+                start, end = 0, ids.size(0)
             else:
-                start, end = max(0, ids.size(0) - max_window), ids.size(0)
+                nonzero = torch.nonzero(item_loss_mask)
+                if nonzero.numel() > 0:
+                    r_start = nonzero[0, 0]
+                    start = torch.clamp(
+                        r_start - (max_window // 2),
+                        min=0,
+                        max=max(0, ids.size(0) - max_window),
+                    ).item()
+                    end = min(start + max_window, ids.size(0))
+                else:
+                    start, end = max(0, ids.size(0) - max_window), ids.size(0)
 
             if opd_cfg.get("enable", False):
                 from verl_speco.backends.drafter_opd import preprocess_trace

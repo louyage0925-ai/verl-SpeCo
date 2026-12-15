@@ -6,7 +6,7 @@ This directory packages the full DFlare training (standalone / two-stage + onlin
 
 | Component | Baseline Version / Ref | Patch File | Diff Summary |
 | :--- | :--- | :--- | :--- |
-| `verl-SpeCo` | tag `v0.2.1` (`1946c53`) | `verl-speco-0.2.1-dflare.patch` | 34 files (`+4559 / -78`) |
+| `verl-SpeCo` | tag `v0.2.1` (`1946c53`) | `verl-speco-0.2.1-dflare.patch` | 37 files (`+5144 / -130`) |
 | `vllm` | `0.26.0+empty` (`vllm-project/vllm@v0.26.0`) | `vllm-0.26.0-dflare.patch` | 3 files (`+729 / -1`) |
 | `vllm-ascend` | `0.26.0rc2.dev45+g57179dd3e.d20260929` (`vllm-project/vllm-ascend@57179dd3e`) | `vllm-ascend-0.26.0rc2-dflare.patch` | 2 files (`+75 / -0`) |
 
@@ -14,8 +14,8 @@ This directory packages the full DFlare training (standalone / two-stage + onlin
 
 1. **`verl-speco-0.2.1-dflare.patch`**
    - `verl_speco/models/dflare/` (`DFlareConfig`, `DFlareDraftModel` with per-layer adaptive target fusion, heterogeneous `k_proj_target`/`v_proj_target`, activation checkpointing, and Ascend NPU attention paths).
-   - `verl_speco/backends/dflare_trainer_backend.py` & `dflash_trainer_backend.py` (`DFlareTrainerBackend`, `DFlareTrainingModel`, `dflare_gamma_schedule=fixed` default with opt-in `linear`/`epoch_step`, `dflare_ce_chunk_size` chunked full-vocab CE for 64 GB 910B HBM).
-   - Full `verl-SpeCo v0.2.1` pipeline integration: standalone / two-stage (`online` & `saved_hidden`), online RL co-training (`oldlogprob_layer_ids`, `rollout_publish`, `base_trainer`, `draft_training_loop`, `speco_ray_trainer`, `vllm_runtime`), plus import-only vLLM fallback (`verl_speco/integration/vllm_dflare_model.py`) and 910B `weight_nz_mode=0` safety enforcement.
+   - `verl_speco/backends/dflare_trainer_backend.py` & `dflash_trainer_backend.py` (`DFlareTrainerBackend`, `DFlareTrainingModel`, `dflare_gamma_schedule=fixed` default with opt-in `linear`/`epoch_step`, `dflare_ce_chunk_size` chunked full-vocab CE for 64 GB 910B HBM, `dflare_max_window=0/null` full-sequence support).
+   - Full `verl-SpeCo v0.2.1` pipeline integration: standalone / two-stage (`online` & `saved_hidden`), online RL co-training (`oldlogprob_layer_ids`, `oldlogprob_runtime` `sp_size=1` sparse capture, `hidden_state_window_mode=full` variable-length collection, `rollout_publish`, `base_trainer`, `draft_training_loop`, `speco_ray_trainer`, `v1/speco_mixin`, `vllm_runtime`), plus import-only vLLM fallback (`verl_speco/integration/vllm_dflare_model.py`) and 910B `weight_nz_mode=0` safety enforcement.
    - GPU and Ascend 910B 2-card launch scripts (`examples/run_qwen3-8b_drafter_dflare_*.sh`), contract tests, and GPU/NPU smoke scripts.
 
 2. **`vllm-0.26.0-dflare.patch`**
@@ -112,12 +112,12 @@ vllm serve /path/to/Qwen3-8B \
 # CUDA standalone / two-stage training
 bash examples/run_qwen3-8b_drafter_dflare_separate_training.sh
 
-# CUDA online RL co-training with vLLM
+# CUDA online RL co-training with vLLM (add DFLARE_FULL_SEQUENCE=1 for full-sequence uniform anchor sampling)
 bash examples/run_qwen3-8b_drafter_dflare_vllm.sh
 
 # Ascend 910B 2-card standalone / two-stage training
 bash examples/run_qwen3-8b_drafter_dflare_separate_training_npu_2card.sh
 
-# Ascend 910B 2-card online RL co-training with vLLM-Ascend
+# Ascend 910B 2-card online RL co-training with vLLM-Ascend (add DFLARE_FULL_SEQUENCE=1 for full-sequence mode)
 bash examples/run_qwen3-8b_drafter_dflare_vllm_npu_2card.sh
 ```

@@ -79,6 +79,7 @@ from verl_speco.integration.oldlogprob_runtime import (
     OLD_LOGPROB_HIDDEN_WHOLE_REF_KEY,
     OLD_LOGPROB_HIDDEN_WHOLE_REF_META_KEY,
     OLD_LOGPROB_OWNER_RANK_KEY,
+    OLD_LOGPROB_SPARSE_CAPTURE_KEY,
     OLD_LOGPROB_TARGET_LOGZ_TEMPERATURE_KEY,
     OLD_LOGPROB_TIMING_KEY,
 )
@@ -4661,7 +4662,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             .strip()
             .lower()
         )
-        if mode not in {"front", "random"}:
+        if mode not in {"front", "random", "full"}:
             return "front"
         return mode
 
@@ -5032,13 +5033,62 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         batch_size = int(prompts.size(0))
         prompt_width = int(prompts.size(1))
 
-        train_rows = self._speco_oldlogprob_window_train_rows(training_cfg)
-        if train_rows <= 0:
-            return None
-        hidden_rows = train_rows + 1
-        collect_mask = torch.zeros(batch_size, dtype=torch.bool)
-        hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
-        hidden_position_mask = torch.zeros(batch_size, hidden_rows, dtype=torch.bool)
+        full_window_mode = window_mode == "full"
+        algorithm = (
+            str(
+                _get_nested(
+                    self._speco_drafter_config(), ("speculative_algorithm",), ""
+                )
+                or ""
+            )
+            .strip()
+            .upper()
+        )
+        min_response_rows = 1
+        full_max_tokens: int | None = None
+        selected_sample_rows: dict[int, int] = {}
+        if full_window_mode:
+            train_rows = 0
+            hidden_rows = 0
+            raw_min_response = training_cfg.get("hidden_state_min_response_tokens")
+            if raw_min_response is not None and str(raw_min_response).strip() != "":
+                min_response_rows = int(raw_min_response)
+                if min_response_rows < 1:
+                    raise ValueError(
+                        "hidden_state_min_response_tokens must be a positive integer"
+                    )
+            elif algorithm in {"DFLASH", "DFLARE"}:
+                block_size_key = f"{algorithm.lower()}_block_size"
+                raw_block_size = training_cfg.get(
+                    block_size_key, training_cfg.get("dflash_block_size", 16)
+                )
+                min_response_rows = max(int(raw_block_size or 16), 2)
+            elif algorithm in {"DSPARK", "DSV4_DSPARK", "EAGLE3"}:
+                min_response_rows = 2
+            else:
+                min_response_rows = 1
+            raw_max_tokens = training_cfg.get("hidden_state_max_tokens_per_sample")
+            if raw_max_tokens is not None and str(raw_max_tokens).strip() != "":
+                parsed_max_tokens = int(raw_max_tokens)
+                if parsed_max_tokens < 0:
+                    raise ValueError(
+                        "hidden_state_max_tokens_per_sample must be non-negative"
+                    )
+                if parsed_max_tokens > 0:
+                    full_max_tokens = parsed_max_tokens
+            collect_mask = torch.zeros(batch_size, dtype=torch.bool)
+            hidden_positions = torch.zeros(batch_size, 0, dtype=torch.long)
+            hidden_position_mask = torch.zeros(batch_size, 0, dtype=torch.bool)
+        else:
+            train_rows = self._speco_oldlogprob_window_train_rows(training_cfg)
+            if train_rows <= 0:
+                return None
+            hidden_rows = train_rows + 1
+            collect_mask = torch.zeros(batch_size, dtype=torch.bool)
+            hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
+            hidden_position_mask = torch.zeros(
+                batch_size, hidden_rows, dtype=torch.bool
+            )
         owner_rank = torch.full((batch_size,), -1, dtype=torch.long)
 
         owner_count = self._speco_owner_bucket_count()
@@ -5090,8 +5140,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 max_per_owner = writer_minimum
         max_tokens_per_owner = collection_plan.max_tokens_per_replica
         if max_tokens_per_owner is not None:
-            max_tokens_per_owner = max(max_tokens_per_owner, 0)
-            if bubble_collection and not sync_aligned_collection:
+            if max_tokens_per_owner <= 0:
+                max_tokens_per_owner = None
+            elif (
+                not full_window_mode
+                and bubble_collection
+                and not sync_aligned_collection
+            ):
                 # Old-logprob capture needs one extra hidden row for shifted
                 # supervision.  A common ``N * window_rows`` token budget would
                 # therefore admit only N-1 samples after Bubble concentrates
@@ -5153,20 +5208,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         # collection budget, never a physical prefix of the actor batch.
         usable_window_size = batch_size
         capacity_per_owner = max_per_owner
-        if max_tokens_per_owner is not None:
+        if not full_window_mode and max_tokens_per_owner is not None:
             capacity_per_owner = min(
                 capacity_per_owner, max_tokens_per_owner // hidden_rows
             )
-        algorithm = (
-            str(
-                _get_nested(
-                    self._speco_drafter_config(), ("speculative_algorithm",), ""
-                )
-                or ""
-            )
-            .strip()
-            .upper()
-        )
         if algorithm == "DSPARK" or hard_enabled:
             collection_limit = int(
                 training_cfg.get("dspark_collect_samples_per_step", 80)
@@ -5209,9 +5254,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             response_lens.append(response_len)
             if prompt_len <= 0:
                 continue
-            if response_len < hidden_rows:
-                short_response_skipped += 1
-                continue
+            if full_window_mode:
+                total_len = prompt_len + response_len
+                kept_len = (
+                    min(total_len, full_max_tokens)
+                    if full_max_tokens is not None
+                    else total_len
+                )
+                kept_response_len = kept_len - prompt_len
+                if kept_response_len < min_response_rows or kept_len < 2:
+                    short_response_skipped += 1
+                    continue
+                sample_hidden_rows = kept_len - 1
+            else:
+                if response_len < hidden_rows:
+                    short_response_skipped += 1
+                    continue
+                sample_hidden_rows = hidden_rows
             candidate_count += 1
             sample_key = f"{step_key}:{batch_idx}:{prompt_len}:{response_len}"
             if (
@@ -5224,6 +5283,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                     "batch_idx": batch_idx,
                     "prompt_len": prompt_len,
                     "response_len": response_len,
+                    "sample_hidden_rows": sample_hidden_rows,
                     "sample_key": sample_key,
                     "request_id": request_ids[batch_idx],
                     "mean_accept_len": request_accept_lens[batch_idx],
@@ -5251,36 +5311,42 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 mean_accept_len_tensor[index] = float(mean_accept_len)
                 hard_score[index] = float(-mean_accept_len)
 
-        def owner_has_capacity(owner: int) -> bool:
+        def owner_has_capacity(owner: int, sample_rows: int) -> bool:
             if owner not in eligible_owner_ranks:
                 return False
             if owner_counts[owner] >= max_per_owner:
                 return False
             return (
                 max_tokens_per_owner is None
-                or owner_token_counts[owner] + hidden_rows <= max_tokens_per_owner
+                or owner_token_counts[owner] + sample_rows <= max_tokens_per_owner
             )
 
         def add_candidate(candidate: dict[str, Any], owner: int) -> bool:
             nonlocal selected_count
-            if selected_count >= total_capacity or not owner_has_capacity(owner):
+            sample_rows = int(candidate["sample_hidden_rows"])
+            if selected_count >= total_capacity or not owner_has_capacity(
+                owner, sample_rows
+            ):
                 return False
             batch_idx = int(candidate["batch_idx"])
-            max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
-            if window_mode == "random":
-                random_offset = self._speco_hash_int(
-                    f"{candidate['sample_key']}:window", max_start_offset
-                )
+            if full_window_mode:
+                selected_sample_rows[batch_idx] = sample_rows
             else:
-                random_offset = 0
-            start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
-            positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
+                max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
+                if window_mode == "random":
+                    random_offset = self._speco_hash_int(
+                        f"{candidate['sample_key']}:window", max_start_offset
+                    )
+                else:
+                    random_offset = 0
+                start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
+                positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
+                hidden_positions[batch_idx, :] = positions
+                hidden_position_mask[batch_idx, :] = True
             collect_mask[batch_idx] = True
-            hidden_positions[batch_idx, :] = positions
-            hidden_position_mask[batch_idx, :] = True
             owner_rank[batch_idx] = owner
             owner_counts[owner] += 1
-            owner_token_counts[owner] += hidden_rows
+            owner_token_counts[owner] += sample_rows
             selected_count += 1
             return True
 
@@ -5348,6 +5414,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
             )
 
         selected_indices = collect_mask.nonzero(as_tuple=False).flatten().tolist()
+        if full_window_mode:
+            hidden_rows = max(selected_sample_rows.values(), default=0)
+            hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
+            hidden_position_mask = torch.zeros(
+                batch_size, hidden_rows, dtype=torch.bool
+            )
+            for batch_idx, sample_rows in selected_sample_rows.items():
+                hidden_positions[batch_idx, :sample_rows] = torch.arange(
+                    0, sample_rows, dtype=torch.long
+                )
+                hidden_position_mask[batch_idx, :sample_rows] = True
         if sync_aligned_collection:
             if selected_indices:
                 # Pin only after selection succeeds: empty/skipped collection
@@ -5374,7 +5451,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 owner_counts = torch.bincount(
                     owner_rank[collect_mask], minlength=owner_count
                 ).tolist()
-                owner_token_counts = [count * hidden_rows for count in owner_counts]
+                if full_window_mode:
+                    owner_token_counts = [0 for _ in range(owner_count)]
+                    for batch_idx, sample_rows in selected_sample_rows.items():
+                        owner_token_counts[int(owner_rank[batch_idx].item())] += (
+                            sample_rows
+                        )
+                else:
+                    owner_token_counts = [count * hidden_rows for count in owner_counts]
             eligible_owner_ranks = routed_owner_ranks
         hard_counts = [
             int((collect_mask & is_hard & (owner_rank == owner)).sum())
@@ -5616,6 +5700,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
         response_mask_tensor = batch.batch.get("response_mask", None)
         collect_mask = collect_plan["collect_mask"]
         hidden_positions = collect_plan["hidden_positions"]
+        hidden_position_mask = collect_plan.get("hidden_position_mask")
         owner_rank = collect_plan["owner_rank"]
         prompt_lens = collect_plan["prompt_lens"]
         response_lens = collect_plan["response_lens"]
@@ -5700,7 +5785,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 continue
             prompt_len = int(prompt_lens[batch_idx])
             response_len = int(response_lens[batch_idx])
-            valid_positions = hidden_positions[batch_idx].reshape(-1)
+            row_positions = hidden_positions[batch_idx].reshape(-1)
+            if torch.is_tensor(hidden_position_mask):
+                row_mask = hidden_position_mask[batch_idx].bool().reshape(-1)
+                valid_positions = row_positions[row_mask]
+            else:
+                valid_positions = row_positions
             valid_rows = int(valid_positions.numel())
             if valid_rows <= 0:
                 skipped_empty_positions += 1
@@ -8655,6 +8745,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
                 self._speco_oldlogprob_hidden_layout(),
             )
             tu.assign_non_tensor_data(batch_td, OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY, True)
+            if collect_plan.get("window_mode") == "full":
+                tu.assign_non_tensor_data(
+                    batch_td, OLD_LOGPROB_SPARSE_CAPTURE_KEY, True
+                )
             # Pass the user's sequence_parallel setting through the batch,
             # because MindSpeed repatch may override tf_config.sequence_parallel
             # back to True even when the user sets it to False.

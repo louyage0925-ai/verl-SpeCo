@@ -137,7 +137,7 @@ index 0000000..b27c4d5
 +    "$@"
 diff --git a/examples/run_qwen3-8b_drafter_dflare_separate_training_npu_2card.sh b/examples/run_qwen3-8b_drafter_dflare_separate_training_npu_2card.sh
 new file mode 100755
-index 0000000..88e314d
+index 0000000..bd29f54
 --- /dev/null
 +++ b/examples/run_qwen3-8b_drafter_dflare_separate_training_npu_2card.sh
 @@ -0,0 +1,156 @@
@@ -208,7 +208,7 @@ index 0000000..88e314d
 +DFLARE_NUM_TARGET_LAYERS=${DFLARE_NUM_TARGET_LAYERS:-9}
 +DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-fixed} # fixed | linear | epoch_step
 +DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
-+DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-1024}
++DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-1024} # 0 keeps all feature rows (paper-faithful full sequence)
 +DFLARE_ACTIVATION_CHECKPOINTING=${DFLARE_ACTIVATION_CHECKPOINTING:-true}
 +DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
 +DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
@@ -299,10 +299,10 @@ index 0000000..88e314d
 +    "$@"
 diff --git a/examples/run_qwen3-8b_drafter_dflare_vllm.sh b/examples/run_qwen3-8b_drafter_dflare_vllm.sh
 new file mode 100755
-index 0000000..2775e6d
+index 0000000..020c8fd
 --- /dev/null
 +++ b/examples/run_qwen3-8b_drafter_dflare_vllm.sh
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,152 @@
 +#!/usr/bin/env bash
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
@@ -340,6 +340,28 @@ index 0000000..2775e6d
 +TRAIN_FILE=${TRAIN_FILE:-/path/to/train_file}
 +TEST_FILE=${TEST_FILE:-/path/to/test_file}
 +DRAFTER_PATH=${DRAFTER_PATH:-/path/to/dflare-drafter-checkpoint}
++
++# Set DFLARE_FULL_SEQUENCE=1 for paper-faithful full-sequence collection and
++# uniform random anchor sampling across the full response (no 512-token crop).
++DFLARE_FULL_SEQUENCE=${DFLARE_FULL_SEQUENCE:-0}
++if [[ "${DFLARE_FULL_SEQUENCE}" == "1" ]]; then
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-full}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-512}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-0}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
++else
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-front}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-512}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-64}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-16384}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-false}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
++fi
++HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE:-512}
++HIDDEN_STATE_MIN_RESPONSE_TOKENS=${HIDDEN_STATE_MIN_RESPONSE_TOKENS:-null}
++HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-null}
 +
 +PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
 +    algorithm.adv_estimator=grpo \
@@ -393,12 +415,19 @@ index 0000000..2775e6d
 +    actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=True \
 +    actor_rollout_ref.rollout.drafter.training.old_logprob_hidden_capture_impl=forward_hook \
 +    actor_rollout_ref.rollout.drafter.training.dflare_block_size=16 \
-+    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=64 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS} \
 +    actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=7 \
 +    actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=9 \
 +    actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=fixed \
 +    actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=7.0 \
-+    actor_rollout_ref.rollout.drafter.training.dflare_max_window=512 \
++    actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_mode=${HIDDEN_STATE_WINDOW_MODE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_min_response_tokens=${HIDDEN_STATE_MIN_RESPONSE_TOKENS} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_max_tokens_per_sample=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.max_collect_tokens_per_step_per_replica=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA} \
++    actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE} \
++    actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN} \
 +    actor_rollout_ref.rollout.drafter.rollout.spec_steps=1 \
 +    actor_rollout_ref.rollout.drafter.rollout.spec_topk=1 \
 +    actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=15 \
@@ -428,10 +457,10 @@ index 0000000..2775e6d
 +    trainer.total_epochs=6 "$@"
 diff --git a/examples/run_qwen3-8b_drafter_dflare_vllm_npu_2card.sh b/examples/run_qwen3-8b_drafter_dflare_vllm_npu_2card.sh
 new file mode 100755
-index 0000000..940ad23
+index 0000000..858f709
 --- /dev/null
 +++ b/examples/run_qwen3-8b_drafter_dflare_vllm_npu_2card.sh
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,197 @@
 +#!/usr/bin/env bash
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
@@ -496,6 +525,32 @@ index 0000000..940ad23
 +TEST_FILE=${TEST_FILE:-/path/to/test_file}
 +DRAFTER_PATH=${DRAFTER_PATH:-/path/to/dflare-drafter-checkpoint}
 +
++# Set DFLARE_FULL_SEQUENCE=1 for paper-faithful full-sequence collection and
++# uniform random anchor sampling across the full response (tuned for 64 GB HBM).
++DFLARE_FULL_SEQUENCE=${DFLARE_FULL_SEQUENCE:-0}
++if [[ "${DFLARE_FULL_SEQUENCE}" == "1" ]]; then
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-full}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-128}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-1}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-0}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-4608}
++else
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-front}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-512}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-64}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-0}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-4}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-16384}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-false}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
++fi
++HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE:-512}
++HIDDEN_STATE_MIN_RESPONSE_TOKENS=${HIDDEN_STATE_MIN_RESPONSE_TOKENS:-null}
++HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-null}
++
 +PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
 +    algorithm.adv_estimator=grpo \
 +    transfer_queue.enable=False \
@@ -552,15 +607,19 @@ index 0000000..940ad23
 +    actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=True \
 +    actor_rollout_ref.rollout.drafter.training.old_logprob_hidden_capture_impl=forward_hook \
 +    actor_rollout_ref.rollout.drafter.training.dflare_block_size=16 \
-+    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=64 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS} \
 +    actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=7 \
 +    actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=9 \
-+    actor_rollout_ref.rollout.drafter.training.dflare_max_window=512 \
++    actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW} \
++    actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE} \
 +    actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=restricted_ce \
 +    actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=fixed \
 +    actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=7.0 \
 +    actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=true \
 +    actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=false \
++    actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${DRAFTER_BATCH_SIZE_PER_GPU} \
++    actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE} \
++    actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN} \
 +    actor_rollout_ref.rollout.drafter.training.is_offload_param=True \
 +    actor_rollout_ref.rollout.drafter.training.is_offload_optimizer=True \
 +    actor_rollout_ref.rollout.drafter.training.park_hccl_after_drafter_training=True \
@@ -569,7 +628,11 @@ index 0000000..940ad23
 +    actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=15 \
 +    actor_rollout_ref.rollout.drafter.training.step=10 \
 +    actor_rollout_ref.rollout.drafter.training.max_collect_samples_per_step_per_replica=16 \
-+    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=512 \
++    actor_rollout_ref.rollout.drafter.training.max_collect_tokens_per_step_per_replica=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_mode=${HIDDEN_STATE_WINDOW_MODE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_min_response_tokens=${HIDDEN_STATE_MIN_RESPONSE_TOKENS} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_max_tokens_per_sample=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE} \
 +    actor_rollout_ref.rollout.drafter.training.collect_interval_steps=5 \
 +    actor_rollout_ref.rollout.drafter.training.training_interval_steps=5 \
 +    actor_rollout_ref.rollout.drafter.training.publish_async=False \
@@ -856,10 +919,10 @@ index 0000000..0eafc87
 +    assert "libjemalloc.so.2" in co_text
 diff --git a/tests/integration/test_dflare_backend_contract.py b/tests/integration/test_dflare_backend_contract.py
 new file mode 100644
-index 0000000..3d0f870
+index 0000000..7712fbd
 --- /dev/null
 +++ b/tests/integration/test_dflare_backend_contract.py
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,613 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1304,6 +1367,323 @@ index 0000000..3d0f870
 +    assert loaded.num_hidden_layers == 7
 +    assert loaded.num_context_layers == 9
 +    assert loaded.target_layer_ids == [1, 5, 9, 13, 17, 21, 25, 29, 33]
++
++
++def test_dflare_max_window_zero_and_none_keep_full_sequence() -> None:
++    torch = pytest.importorskip("torch")
++    pytest.importorskip("transformers")
++    from verl_speco.backends.dflare_trainer_backend import DFlareTrainingModel
++    from verl_speco.models.dflare import DFlareDraftModel
++
++    cfg = _tiny_dflare_config(max_position_embeddings=256)
++    prompt_len = 24
++    response_len = 72
++    total_len = prompt_len + response_len
++    input_ids = torch.arange(total_len, dtype=torch.long) % cfg.vocab_size
++    hidden_states = torch.randn(total_len - 1, cfg.hidden_size * cfg.num_context_layers)
++    loss_mask = torch.cat([torch.zeros(prompt_len), torch.ones(response_len)])
++    item = {
++        "input_ids": input_ids,
++        "hidden_states": hidden_states,
++        "loss_mask": loss_mask,
++        "hidden_states_layout": "dflash_aux",
++    }
++
++    for disabled_window in (0, None):
++        backend = _dflare_backend(
++            dflare_max_window=disabled_window, dflash_max_window=32
++        )
++        assert backend._max_window() is None
++        preprocessed = backend.preprocess_individual_items(
++            [item], torch.device("cpu"), cfg
++        )
++        assert int(preprocessed["ids"][0].size(0)) == total_len
++        assert int(preprocessed["h_states"][0].size(0)) == total_len - 1
++        assert int(preprocessed["masks"][0].size(0)) == total_len
++        assert float(preprocessed["masks"][0][:prompt_len].sum().item()) == 0.0
++        assert float(preprocessed["masks"][0][prompt_len:].sum().item()) == float(
++            response_len
++        )
++
++    # Positive dflare_max_window still crops around first response token.
++    cropped_backend = _dflare_backend(dflare_max_window=32)
++    assert cropped_backend._max_window() == 32
++    cropped = cropped_backend.preprocess_individual_items(
++        [item], torch.device("cpu"), cfg
++    )
++    assert int(cropped["ids"][0].size(0)) == 32
++    assert int(cropped["h_states"][0].size(0)) == 32
++
++    # Negative dflare_max_window fails closed.
++    bad_backend = _dflare_backend(dflare_max_window=-4)
++    with pytest.raises(ValueError, match="dflare_max_window must be non-negative"):
++        bad_backend._max_window()
++
++    # Full-sequence anchor sampling covers tail positions well past the prompt.
++    torch.manual_seed(123)
++    draft = DFlareDraftModel(cfg)
++    wrapper = DFlareTrainingModel(draft_model=draft, block_size=4, num_anchors=32)
++    anchors, keep = wrapper._sample_anchor_positions(
++        total_len, loss_mask.unsqueeze(0), torch.device("cpu")
++    )
++    valid_anchors = anchors[keep]
++    assert int(valid_anchors.min().item()) >= prompt_len
++    assert int(valid_anchors.max().item()) <= total_len - 4
++    assert int(valid_anchors.max().item()) > prompt_len + (response_len // 2)
++
++
++def test_dflare_oldlogprob_sparse_capture_sp1_preserves_variable_length_rows(
++    monkeypatch,
++) -> None:
++    import sys
++    import types
++    from types import SimpleNamespace
++
++    torch = pytest.importorskip("torch")
++    from verl_speco.integration import oldlogprob_runtime as runtime
++
++    for name in (
++        "verl",
++        "verl.utils",
++        "verl.utils.tensordict_utils",
++        "verl.utils.dataset",
++        "verl.utils.dataset.dataset_utils",
++    ):
++        if name not in sys.modules:
++            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
++    monkeypatch.setattr(
++        sys.modules["verl.utils.tensordict_utils"],
++        "get_non_tensor_data",
++        lambda data, key, default=None: data.get(key, default),
++        raising=False,
++    )
++    monkeypatch.setattr(
++        sys.modules["verl.utils.dataset.dataset_utils"],
++        "DatasetPadMode",
++        SimpleNamespace(NO_PADDING="no_padding"),
++        raising=False,
++    )
++    monkeypatch.setattr(runtime, "_BATCH_POSTPROCESS_PATCHED", True)
++    monkeypatch.setattr(runtime, "_POSTPROCESS_PATCHED", True)
++
++    stored = {}
++
++    def fake_put(value):
++        key = f"ref-{len(stored)}"
++        stored[key] = value
++        return key
++
++    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(put=fake_put))
++
++    # 3 samples with variable lengths (6, 4, 10); sample 1 is not collected.
++    offsets = torch.tensor([0, 6, 10, 20], dtype=torch.long)
++    positions = torch.zeros((3, 9), dtype=torch.long)
++    pos_mask = torch.zeros((3, 9), dtype=torch.bool)
++    positions[0, :5] = torch.arange(5)
++    pos_mask[0, :5] = True
++    positions[2, :9] = torch.arange(9)
++    pos_mask[2, :9] = True
++    collect_mask = torch.tensor([True, False, True], dtype=torch.bool)
++
++    micro_batch = {
++        "input_ids": SimpleNamespace(
++            offsets=lambda: offsets, values=lambda: torch.zeros(20, dtype=torch.long)
++        ),
++        runtime.OLD_LOGPROB_COLLECT_MASK_KEY: collect_mask,
++        runtime.OLD_LOGPROB_HIDDEN_POSITIONS_KEY: positions,
++        runtime.OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY: pos_mask,
++        runtime.OLD_LOGPROB_OWNER_RANK_KEY: torch.tensor([0, -1, 0], dtype=torch.long),
++        runtime.OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY: True,
++        runtime.OLD_LOGPROB_SPARSE_CAPTURE_KEY: True,
++    }
++    context = runtime._build_selection_context(
++        SimpleNamespace(use_ulysses_sp=False, ulysses_sequence_parallel_size=1),
++        {"pad_size": 0},
++        micro_batch,
++    )
++    assert context["sparse_sp_merge"] is False
++    assert context["sparse_capture"] is True
++
++    layer0 = torch.arange(20 * 2, dtype=torch.float32).reshape(20, 2)
++    layer1 = layer0 + 1000.0
++    selected, owner_mask = runtime._select_and_merge_concatenated_hidden(
++        context, [layer0, layer1]
++    )
++    assert runtime._is_sparse_selected(selected)
++    assert owner_mask is None
++    assert selected["rows"].shape == (14, 4)
++
++    exported = runtime._put_oldlogprob_hidden_refs(
++        {runtime.OLD_LOGPROB_HIDDEN_STATES_KEY: selected}, micro_batch
++    )
++    metas = exported[runtime.OLD_LOGPROB_HIDDEN_REF_META_KEY]
++    refs = exported[runtime.OLD_LOGPROB_HIDDEN_REFS_KEY]
++    assert metas[1] is None and refs[1] is None
++
++    from verl_speco.integration.tensor_wire import decode_cpu_tensors
++
++    for batch_idx, (seq_offset, length) in ((0, (0, 5)), (2, (10, 9))):
++        meta = metas[batch_idx]
++        payload = decode_cpu_tensors(stored[refs[batch_idx]])
++        tensor = payload["hidden"] if isinstance(payload, dict) else payload
++        actual = tensor[meta["chunk_start"] : meta["chunk_start"] + meta["chunk_length"]]
++        expected = torch.cat(
++            [
++                layer0[seq_offset : seq_offset + length],
++                layer1[seq_offset : seq_offset + length],
++            ],
++            dim=-1,
++        )
++        assert actual.shape == (length, 4)
++        torch.testing.assert_close(actual, expected)
+diff --git a/tests/integration/test_drafter_runtime_control_contract.py b/tests/integration/test_drafter_runtime_control_contract.py
+index d406daf..d7b2ebb 100644
+--- a/tests/integration/test_drafter_runtime_control_contract.py
++++ b/tests/integration/test_drafter_runtime_control_contract.py
+@@ -2103,3 +2103,143 @@ def test_dspark_hard_sample_ratio_matrix(candidate, sample, expected_hard):
+         assert torch.equal(batch.batch[key], value)
+     if candidate:
+         assert int(plan["collect_mask"][80:].sum()) > 0
++
++
++def test_oldlogprob_collect_plan_full_sequence_mode_variable_lengths_and_collection() -> (
++    None
++):
++    trainer = _trainer(
++        {
++            "collect_hidden_states_from_old_logprob": True,
++            "collect_interval_steps": 1,
++            "training_interval_steps": 1,
++            "hidden_state_window_mode": "full",
++            "hidden_state_window_tokens_per_sample": 0,
++            "dflare_block_size": 16,
++            "max_collect_samples_per_step_per_replica": 16,
++            "max_collect_tokens_per_step_per_replica": 0,
++        },
++        step=3,
++    )
++    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DFLARE"
++    trainer.config.actor_rollout_ref.actor.strategy = "fsdp2"
++    trainer._speco_online_enabled = lambda: True
++    trainer._speco_owner_bucket_count = lambda: 1
++    trainer._speco_dispatch_bucket_count = lambda: None
++
++    # 3 samples:
++    #   0: prompt=4, response=15 -> skipped (< dflare_block_size=16)
++    #   1: prompt=4, response=16 -> kept, hidden_rows = 4 + 16 - 1 = 19 (0..18)
++    #   2: prompt=6, response=40 -> kept, hidden_rows = 6 + 40 - 1 = 45 (0..44)
++    prompt_width, response_width = 6, 40
++    prompts = torch.arange(1, 3 * prompt_width + 1, dtype=torch.long).reshape(
++        3, prompt_width
++    )
++    responses = torch.arange(100, 100 + 3 * response_width, dtype=torch.long).reshape(
++        3, response_width
++    )
++    attention_mask = torch.zeros((3, prompt_width + response_width), dtype=torch.long)
++    response_mask = torch.zeros((3, response_width), dtype=torch.long)
++    for idx, (p_len, r_len) in enumerate(((4, 15), (4, 16), (6, 40))):
++        attention_mask[idx, prompt_width - p_len : prompt_width] = 1
++        attention_mask[idx, prompt_width : prompt_width + r_len] = 1
++        response_mask[idx, :r_len] = 1
++
++    batch = SimpleNamespace(
++        batch={
++            "prompts": prompts,
++            "responses": responses,
++            "attention_mask": attention_mask,
++            "response_mask": response_mask,
++        }
++    )
++    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
++    assert plan is not None
++    assert plan["window_mode"] == "full"
++    assert plan["selected_count"] == 2
++    assert trainer._speco_last_oldlogprob_short_response_skipped == 1
++    assert plan["collect_mask"].tolist() == [False, True, True]
++    assert plan["hidden_rows"] == 45
++    assert plan["hidden_positions"].shape == (3, 45)
++    assert plan["hidden_position_mask"].shape == (3, 45)
++    assert int(plan["hidden_position_mask"][0].sum().item()) == 0
++    assert int(plan["hidden_position_mask"][1].sum().item()) == 19
++    assert int(plan["hidden_position_mask"][2].sum().item()) == 45
++    assert plan["hidden_positions"][1, :19].tolist() == list(range(19))
++    assert plan["hidden_positions"][2, :45].tolist() == list(range(45))
++    assert plan["owner_token_counts"] == [19 + 45]
++
++    captured = {}
++    trainer._speco_execute_collection = lambda _plan, payload: (
++        captured.setdefault("payload", payload) or SimpleNamespace(collected_samples=2)
++    )
++    dense_hidden = torch.arange(3 * 45 * 2, dtype=torch.float32).reshape(3, 45, 2)
++    output = {_speco_ray_trainer.OLD_LOGPROB_HIDDEN_STATES_KEY: dense_hidden}
++    assert trainer._speco_collect_oldlogprob_features(batch, plan, output) == 2
++
++    collected_samples = captured["payload"].buckets[0]
++    assert len(collected_samples) == 2
++    assert collected_samples[0]["hidden_positions"].tolist() == [list(range(19))]
++    assert collected_samples[0]["hidden_position_start"] == 0
++    assert collected_samples[0]["hidden_position_end"] == 19
++    assert collected_samples[0]["hidden_states"].shape == (1, 19, 2)
++    assert collected_samples[0]["input_ids"].shape == (1, 20)
++    assert collected_samples[1]["hidden_positions"].tolist() == [list(range(45))]
++    assert collected_samples[1]["hidden_position_start"] == 0
++    assert collected_samples[1]["hidden_position_end"] == 45
++    assert collected_samples[1]["hidden_states"].shape == (1, 45, 2)
++    assert collected_samples[1]["input_ids"].shape == (1, 46)
++
++
++def test_oldlogprob_collect_plan_full_mode_dynamic_token_budget_and_cap() -> None:
++    trainer = _trainer(
++        {
++            "collect_hidden_states_from_old_logprob": True,
++            "collect_interval_steps": 1,
++            "training_interval_steps": 1,
++            "hidden_state_window_mode": "full",
++            "dflare_block_size": 8,
++            "hidden_state_max_tokens_per_sample": 30,
++            "max_collect_samples_per_step_per_replica": 4,
++            "max_collect_tokens_per_step_per_replica": 50,
++        },
++        step=4,
++    )
++    trainer.config.actor_rollout_ref.rollout.drafter.speculative_algorithm = "DFLARE"
++    trainer.config.actor_rollout_ref.actor.strategy = "fsdp2"
++    trainer._speco_online_enabled = lambda: True
++    trainer._speco_owner_bucket_count = lambda: 1
++
++    # 3 samples:
++    #   0: prompt=5, response=40 -> capped to 30 total -> 29 hidden rows (admitted: 29/50)
++    #   1: prompt=5, response=15 -> 20 total -> 19 hidden rows (admitted: 48/50)
++    #   2: prompt=5, response=15 -> 20 total -> 19 hidden rows (rejected: 48+19 > 50)
++    batch = SimpleNamespace(
++        batch={
++            "prompts": torch.ones((3, 5), dtype=torch.long),
++            "responses": torch.ones((3, 40), dtype=torch.long),
++            "attention_mask": torch.tensor(
++                [
++                    [1] * 5 + [1] * 40,
++                    [1] * 5 + [1] * 15 + [0] * 25,
++                    [1] * 5 + [1] * 15 + [0] * 25,
++                ],
++                dtype=torch.long,
++            ),
++            "response_mask": torch.tensor(
++                [
++                    [1] * 40,
++                    [1] * 15 + [0] * 25,
++                    [1] * 15 + [0] * 25,
++                ],
++                dtype=torch.long,
++            ),
++        }
++    )
++    plan = trainer._speco_build_oldlogprob_collect_plan(batch)
++    assert plan is not None
++    assert plan["collect_mask"].tolist() == [True, True, False]
++    assert plan["hidden_rows"] == 29
++    assert int(plan["hidden_position_mask"][0].sum().item()) == 29
++    assert int(plan["hidden_position_mask"][1].sum().item()) == 19
++    assert plan["owner_token_counts"] == [48]
 diff --git a/tests/integration/test_vllm_dflare_runtime_contract.py b/tests/integration/test_vllm_dflare_runtime_contract.py
 new file mode 100644
 index 0000000..ed6f7d7
@@ -1906,7 +2286,7 @@ index 0000000..48d7b91
 +    main()
 diff --git a/verl_speco/backends/dflare_trainer_backend.py b/verl_speco/backends/dflare_trainer_backend.py
 new file mode 100644
-index 0000000..f50f7c1
+index 0000000..d5e365d
 --- /dev/null
 +++ b/verl_speco/backends/dflare_trainer_backend.py
 @@ -0,0 +1,640 @@
@@ -2105,13 +2485,13 @@ index 0000000..f50f7c1
 +            return value
 +        return training_cfg.get(dflash_key, default)
 +
-+    def _max_window(self) -> int:
++    def _max_window(self) -> int | None:
 +        training_cfg = self.config.rollout.drafter.training
-+        return int(
-+            self._training_value(
-+                training_cfg, "dflare_max_window", "dflash_max_window", 512
-+            )
-+        )
++        if "dflare_max_window" in training_cfg:
++            raw_max_window = training_cfg.get("dflare_max_window", None)
++            return self._normalize_max_window(raw_max_window, "dflare_max_window")
++        raw_max_window = training_cfg.get("dflash_max_window", 512)
++        return self._normalize_max_window(raw_max_window, "dflash_max_window")
 +
 +    def _opd_block_size(self) -> int:
 +        training_cfg = self.config.rollout.drafter.training
@@ -2551,7 +2931,7 @@ index 0000000..f50f7c1
 +    "compute_dflare_decay_gamma",
 +]
 diff --git a/verl_speco/backends/dflash_trainer_backend.py b/verl_speco/backends/dflash_trainer_backend.py
-index 5c7a6bd..d8affe2 100644
+index 5c7a6bd..fc3ece3 100644
 --- a/verl_speco/backends/dflash_trainer_backend.py
 +++ b/verl_speco/backends/dflash_trainer_backend.py
 @@ -342,6 +342,7 @@ class DFlashTrainingModel(nn.Module):
@@ -2749,12 +3129,26 @@ index 5c7a6bd..d8affe2 100644
                          top5_correct_count = (
                              (
                                  active_topk[quality_mask]
-@@ -1759,11 +1847,15 @@ class DFlashTrainerBackend:
+@@ -1759,11 +1847,29 @@ class DFlashTrainerBackend:
              param.requires_grad_(False)
          return target_lm_head
  
-+    def _max_window(self) -> int:
-+        return int(self.config.rollout.drafter.training.get("dflash_max_window", 512))
++    @staticmethod
++    def _normalize_max_window(raw_max_window, key_name: str) -> int | None:
++        if raw_max_window is None or str(raw_max_window).strip() == "":
++            return None
++        max_window = int(raw_max_window)
++        if max_window < 0:
++            raise ValueError(f"{key_name} must be non-negative")
++        if max_window == 0:
++            return None
++        return max_window
++
++    def _max_window(self) -> int | None:
++        raw_max_window = self.config.rollout.drafter.training.get(
++            "dflash_max_window", 512
++        )
++        return self._normalize_max_window(raw_max_window, "dflash_max_window")
 +
 +    def _opd_block_size(self) -> int:
 +        return int(self.config.rollout.drafter.training.get("dflash_block_size", 16))
@@ -2768,7 +3162,38 @@ index 5c7a6bd..d8affe2 100644
          pad_id = int(getattr(model_config, "pad_token_id", 0) or 0)
          h_dim = int(
              getattr(model_config, "target_hidden_size", model_config.hidden_size)
-@@ -1856,12 +1948,7 @@ class DFlashTrainerBackend:
+@@ -1835,17 +1941,20 @@ class DFlashTrainerBackend:
+                 int(item_loss_mask.size(0)),
+                 "DFlash",
+             )
+-            nonzero = torch.nonzero(item_loss_mask)
+-            if nonzero.numel() > 0:
+-                r_start = nonzero[0, 0]
+-                start = torch.clamp(
+-                    r_start - (max_window // 2),
+-                    min=0,
+-                    max=max(0, ids.size(0) - max_window),
+-                ).item()
+-                end = min(start + max_window, ids.size(0))
++            if max_window is None:
++                start, end = 0, ids.size(0)
+             else:
+-                start, end = max(0, ids.size(0) - max_window), ids.size(0)
++                nonzero = torch.nonzero(item_loss_mask)
++                if nonzero.numel() > 0:
++                    r_start = nonzero[0, 0]
++                    start = torch.clamp(
++                        r_start - (max_window // 2),
++                        min=0,
++                        max=max(0, ids.size(0) - max_window),
++                    ).item()
++                    end = min(start + max_window, ids.size(0))
++                else:
++                    start, end = max(0, ids.size(0) - max_window), ids.size(0)
+ 
+             if opd_cfg.get("enable", False):
+                 from verl_speco.backends.drafter_opd import preprocess_trace
+@@ -1856,12 +1965,7 @@ class DFlashTrainerBackend:
                          start=start,
                          end=end,
                          layout="dflash",
@@ -2818,10 +3243,37 @@ index 5be41dc..e9f4b27 100644
  
  _MATRIX_NDIM = 2
 diff --git a/verl_speco/config/speco_base.yaml b/verl_speco/config/speco_base.yaml
-index e43ca1a..9cb5e14 100644
+index e43ca1a..4f01524 100644
 --- a/verl_speco/config/speco_base.yaml
 +++ b/verl_speco/config/speco_base.yaml
-@@ -559,6 +559,42 @@ actor_rollout_ref:
+@@ -196,10 +196,18 @@ actor_rollout_ref:
+         request_accept_len_variance_interval_steps: 0
+         collection_sample_rate: 1.0
+         max_collect_samples_per_step_per_replica: 16
++        # Per-replica token cap for old-logprob collection; 0 or null disables.
+         max_collect_tokens_per_step_per_replica: 16384
++        # Window mode for old-logprob hidden capture:
++        #   front  : fixed front window of response tokens
++        #   random : fixed random window inside response tokens
++        #   full   : full prompt + response sequence (no window crop)
+         hidden_state_window_mode: front
+         hidden_state_window_tokens_per_sample: 512
+         hidden_state_window_min_rows: 512
++        # Minimum response tokens required when hidden_state_window_mode=full.
++        # null defaults to the algorithm minimum (e.g. dflare_block_size / dflash_block_size).
++        hidden_state_min_response_tokens: null
+         hidden_state_random_max_offset: null
+         hidden_state_random_seed_by_step: true
+         hidden_state_max_tokens_per_sample: null
+@@ -380,6 +388,7 @@ actor_rollout_ref:
+         dflash_num_hidden_layers: 1
+         dflash_mask_token_id: null
+         dflash_target_layer_ids: null
++        # Optional trainer-side sequence crop; 0 or null keeps all feature rows.
+         dflash_max_window: 512
+         dflash_loss_mode: full_vocab
+         dflash_sampled_ce_negatives: 0
+@@ -559,6 +568,43 @@ actor_rollout_ref:
          dflash2_selector_rank: 256
          dflash2_selector_top_k: 16
          dflash2_selector_loss_weight: 1.0
@@ -2845,6 +3297,7 @@ index e43ca1a..9cb5e14 100644
 +        dflare_num_hidden_layers: 7
 +        dflare_mask_token_id: null
 +        dflare_target_layer_ids: null
++        # Optional trainer-side sequence crop; 0 or null keeps all feature rows.
 +        dflare_max_window: 512
 +        dflare_fusion_init_mode: distance_prior
 +        dflare_fusion_init_alpha: 2.0
@@ -2969,6 +3422,114 @@ index 17cec72..84a2c9a 100644
              ),
              int(target_num_hidden_layers),
          )
+diff --git a/verl_speco/integration/oldlogprob_runtime.py b/verl_speco/integration/oldlogprob_runtime.py
+index 98925b8..a8c5567 100644
+--- a/verl_speco/integration/oldlogprob_runtime.py
++++ b/verl_speco/integration/oldlogprob_runtime.py
+@@ -46,6 +46,7 @@ OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY = "speco_oldlogprob_hidden_position_mask"
+ OLD_LOGPROB_OWNER_RANK_KEY = "speco_oldlogprob_owner_rank"
+ OLD_LOGPROB_HIDDEN_STATES_KEY = "speco_oldlogprob_hidden_states"
+ OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY = "speco_oldlogprob_hidden_object_ref"
++OLD_LOGPROB_SPARSE_CAPTURE_KEY = "speco_oldlogprob_sparse_capture"
+ OLD_LOGPROB_HIDDEN_REFS_KEY = "speco_oldlogprob_hidden_refs"
+ OLD_LOGPROB_HIDDEN_REF_META_KEY = "speco_oldlogprob_hidden_ref_meta"
+ # PP>1 single-put path: the last stage ray.put()s the concatenated hidden
+@@ -332,6 +333,30 @@ def _oldlogprob_hidden_object_ref_enabled(micro_batch: Any) -> bool:
+     return bool(value)
+ 
+ 
++def _oldlogprob_sparse_capture_enabled(micro_batch: Any) -> bool:
++    value = False
++    try:
++        from verl.utils import tensordict_utils as tu
++
++        value = tu.get_non_tensor_data(
++            data=micro_batch, key=OLD_LOGPROB_SPARSE_CAPTURE_KEY, default=False
++        )
++    except Exception:  # noqa: BLE001
++        try:
++            value = micro_batch.get(OLD_LOGPROB_SPARSE_CAPTURE_KEY, False)
++        except Exception:  # noqa: BLE001
++            if _tensor_key_present(micro_batch, OLD_LOGPROB_SPARSE_CAPTURE_KEY):
++                value = micro_batch[OLD_LOGPROB_SPARSE_CAPTURE_KEY]
++    value = getattr(value, "data", value)
++    if isinstance(value, str):
++        return value.strip().lower() not in {"", "0", "false", "no", "off", "n"}
++    return bool(value)
++
++
++def _sparse_capture_enabled(context: dict[str, Any]) -> bool:
++    return bool(context.get("sparse_sp_merge") or context.get("sparse_capture"))
++
++
+ def _is_sparse_sp_non_source_context(context: dict[str, Any]) -> bool:
+     return (
+         bool(context.get("sparse_sp_merge"))
+@@ -1431,6 +1456,10 @@ def _build_selection_context(
+     if sp_size <= 1:
+         compact_selected = False
+     sparse_sp_merge = bool(object_ref_enabled and sp_size > 1)
++    sparse_capture = bool(
++        sparse_sp_merge
++        or (object_ref_enabled and _oldlogprob_sparse_capture_enabled(micro_batch))
++    )
+     selected_batch_indices = [
+         int(batch_idx)
+         for batch_idx in range(int(batch_size))
+@@ -1514,6 +1543,7 @@ def _build_selection_context(
+         "output_batch_size": int(output_batch_size),
+         "compact_selected": bool(compact_selected),
+         "sparse_sp_merge": bool(sparse_sp_merge),
++        "sparse_capture": bool(sparse_capture),
+         "selected_batch_indices": selected_batch_indices,
+         "hidden_rows": int(hidden_rows),
+         "local_positions": local_positions,
+@@ -1764,7 +1794,7 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
+         if hidden is None:
+             return None
+         if hidden.dim() == 3:
+-            if context.get("sparse_sp_merge"):
++            if _sparse_capture_enabled(context):
+                 empty_indices = torch.empty(0, dtype=torch.long, device=hidden.device)
+                 (
+                     hidden_batch_indices,
+@@ -1806,7 +1836,7 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
+                 f"got shape={tuple(hidden.shape)}"
+             )
+ 
+-        if context.get("sparse_sp_merge"):
++        if _sparse_capture_enabled(context):
+             empty_indices = torch.empty(0, dtype=torch.long, device=hidden.device)
+             local_positions, batch_indices, row_indices = (
+                 _filter_selection_indices_for_hidden(context, hidden)
+@@ -2125,6 +2155,8 @@ def _merge_sp_selected(context: dict[str, Any], selected: Any):
+                 "row_indices": row_indices,
+             }
+             return selected, None
++        if context.get("sparse_capture") and context.get("sp_group") is None:
++            return selected, None
+         owner_mask = _owner_mask_from_sparse_selected(context, selected)
+         selected = _dense_selected_from_sparse(context, selected)
+         return selected, owner_mask
+@@ -2948,6 +2980,10 @@ def _build_megatron_selection_context(
+     if sp_size <= 1:
+         compact_selected = False
+     sparse_sp_merge = bool(object_ref_enabled and sp_size > 1)
++    sparse_capture = bool(
++        sparse_sp_merge
++        or (object_ref_enabled and _oldlogprob_sparse_capture_enabled(micro_batch))
++    )
+     selected_batch_indices = [
+         int(batch_idx)
+         for batch_idx in range(int(batch_size))
+@@ -3004,6 +3040,7 @@ def _build_megatron_selection_context(
+         "output_batch_size": int(output_batch_size),
+         "compact_selected": bool(compact_selected),
+         "sparse_sp_merge": bool(sparse_sp_merge),
++        "sparse_capture": bool(sparse_capture),
+         "selected_batch_indices": selected_batch_indices,
+         "hidden_rows": int(hidden_rows),
+         "local_positions": local_positions,
 diff --git a/verl_speco/integration/rollout_publish.py b/verl_speco/integration/rollout_publish.py
 index f570be0..95f584b 100644
 --- a/verl_speco/integration/rollout_publish.py
@@ -5417,10 +5978,283 @@ index 39b8055..0664596 100644
          )
          for result in normalized_results:
 diff --git a/verl_speco/trainer/speco_ray_trainer.py b/verl_speco/trainer/speco_ray_trainer.py
-index a6c790f..92a73b3 100644
+index a6c790f..a6fb795 100644
 --- a/verl_speco/trainer/speco_ray_trainer.py
 +++ b/verl_speco/trainer/speco_ray_trainer.py
-@@ -6117,7 +6117,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+@@ -79,6 +79,7 @@ from verl_speco.integration.oldlogprob_runtime import (
+     OLD_LOGPROB_HIDDEN_WHOLE_REF_KEY,
+     OLD_LOGPROB_HIDDEN_WHOLE_REF_META_KEY,
+     OLD_LOGPROB_OWNER_RANK_KEY,
++    OLD_LOGPROB_SPARSE_CAPTURE_KEY,
+     OLD_LOGPROB_TARGET_LOGZ_TEMPERATURE_KEY,
+     OLD_LOGPROB_TIMING_KEY,
+ )
+@@ -4661,7 +4662,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+             .strip()
+             .lower()
+         )
+-        if mode not in {"front", "random"}:
++        if mode not in {"front", "random", "full"}:
+             return "front"
+         return mode
+ 
+@@ -5032,13 +5033,62 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+         batch_size = int(prompts.size(0))
+         prompt_width = int(prompts.size(1))
+ 
+-        train_rows = self._speco_oldlogprob_window_train_rows(training_cfg)
+-        if train_rows <= 0:
+-            return None
+-        hidden_rows = train_rows + 1
+-        collect_mask = torch.zeros(batch_size, dtype=torch.bool)
+-        hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
+-        hidden_position_mask = torch.zeros(batch_size, hidden_rows, dtype=torch.bool)
++        full_window_mode = window_mode == "full"
++        algorithm = (
++            str(
++                _get_nested(
++                    self._speco_drafter_config(), ("speculative_algorithm",), ""
++                )
++                or ""
++            )
++            .strip()
++            .upper()
++        )
++        min_response_rows = 1
++        full_max_tokens: int | None = None
++        selected_sample_rows: dict[int, int] = {}
++        if full_window_mode:
++            train_rows = 0
++            hidden_rows = 0
++            raw_min_response = training_cfg.get("hidden_state_min_response_tokens")
++            if raw_min_response is not None and str(raw_min_response).strip() != "":
++                min_response_rows = int(raw_min_response)
++                if min_response_rows < 1:
++                    raise ValueError(
++                        "hidden_state_min_response_tokens must be a positive integer"
++                    )
++            elif algorithm in {"DFLASH", "DFLARE"}:
++                block_size_key = f"{algorithm.lower()}_block_size"
++                raw_block_size = training_cfg.get(
++                    block_size_key, training_cfg.get("dflash_block_size", 16)
++                )
++                min_response_rows = max(int(raw_block_size or 16), 2)
++            elif algorithm in {"DSPARK", "DSV4_DSPARK", "EAGLE3"}:
++                min_response_rows = 2
++            else:
++                min_response_rows = 1
++            raw_max_tokens = training_cfg.get("hidden_state_max_tokens_per_sample")
++            if raw_max_tokens is not None and str(raw_max_tokens).strip() != "":
++                parsed_max_tokens = int(raw_max_tokens)
++                if parsed_max_tokens < 0:
++                    raise ValueError(
++                        "hidden_state_max_tokens_per_sample must be non-negative"
++                    )
++                if parsed_max_tokens > 0:
++                    full_max_tokens = parsed_max_tokens
++            collect_mask = torch.zeros(batch_size, dtype=torch.bool)
++            hidden_positions = torch.zeros(batch_size, 0, dtype=torch.long)
++            hidden_position_mask = torch.zeros(batch_size, 0, dtype=torch.bool)
++        else:
++            train_rows = self._speco_oldlogprob_window_train_rows(training_cfg)
++            if train_rows <= 0:
++                return None
++            hidden_rows = train_rows + 1
++            collect_mask = torch.zeros(batch_size, dtype=torch.bool)
++            hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
++            hidden_position_mask = torch.zeros(
++                batch_size, hidden_rows, dtype=torch.bool
++            )
+         owner_rank = torch.full((batch_size,), -1, dtype=torch.long)
+ 
+         owner_count = self._speco_owner_bucket_count()
+@@ -5090,8 +5140,13 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                 max_per_owner = writer_minimum
+         max_tokens_per_owner = collection_plan.max_tokens_per_replica
+         if max_tokens_per_owner is not None:
+-            max_tokens_per_owner = max(max_tokens_per_owner, 0)
+-            if bubble_collection and not sync_aligned_collection:
++            if max_tokens_per_owner <= 0:
++                max_tokens_per_owner = None
++            elif (
++                not full_window_mode
++                and bubble_collection
++                and not sync_aligned_collection
++            ):
+                 # Old-logprob capture needs one extra hidden row for shifted
+                 # supervision.  A common ``N * window_rows`` token budget would
+                 # therefore admit only N-1 samples after Bubble concentrates
+@@ -5153,20 +5208,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+         # collection budget, never a physical prefix of the actor batch.
+         usable_window_size = batch_size
+         capacity_per_owner = max_per_owner
+-        if max_tokens_per_owner is not None:
++        if not full_window_mode and max_tokens_per_owner is not None:
+             capacity_per_owner = min(
+                 capacity_per_owner, max_tokens_per_owner // hidden_rows
+             )
+-        algorithm = (
+-            str(
+-                _get_nested(
+-                    self._speco_drafter_config(), ("speculative_algorithm",), ""
+-                )
+-                or ""
+-            )
+-            .strip()
+-            .upper()
+-        )
+         if algorithm == "DSPARK" or hard_enabled:
+             collection_limit = int(
+                 training_cfg.get("dspark_collect_samples_per_step", 80)
+@@ -5209,9 +5254,23 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+             response_lens.append(response_len)
+             if prompt_len <= 0:
+                 continue
+-            if response_len < hidden_rows:
+-                short_response_skipped += 1
+-                continue
++            if full_window_mode:
++                total_len = prompt_len + response_len
++                kept_len = (
++                    min(total_len, full_max_tokens)
++                    if full_max_tokens is not None
++                    else total_len
++                )
++                kept_response_len = kept_len - prompt_len
++                if kept_response_len < min_response_rows or kept_len < 2:
++                    short_response_skipped += 1
++                    continue
++                sample_hidden_rows = kept_len - 1
++            else:
++                if response_len < hidden_rows:
++                    short_response_skipped += 1
++                    continue
++                sample_hidden_rows = hidden_rows
+             candidate_count += 1
+             sample_key = f"{step_key}:{batch_idx}:{prompt_len}:{response_len}"
+             if (
+@@ -5224,6 +5283,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                     "batch_idx": batch_idx,
+                     "prompt_len": prompt_len,
+                     "response_len": response_len,
++                    "sample_hidden_rows": sample_hidden_rows,
+                     "sample_key": sample_key,
+                     "request_id": request_ids[batch_idx],
+                     "mean_accept_len": request_accept_lens[batch_idx],
+@@ -5251,36 +5311,42 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                 mean_accept_len_tensor[index] = float(mean_accept_len)
+                 hard_score[index] = float(-mean_accept_len)
+ 
+-        def owner_has_capacity(owner: int) -> bool:
++        def owner_has_capacity(owner: int, sample_rows: int) -> bool:
+             if owner not in eligible_owner_ranks:
+                 return False
+             if owner_counts[owner] >= max_per_owner:
+                 return False
+             return (
+                 max_tokens_per_owner is None
+-                or owner_token_counts[owner] + hidden_rows <= max_tokens_per_owner
++                or owner_token_counts[owner] + sample_rows <= max_tokens_per_owner
+             )
+ 
+         def add_candidate(candidate: dict[str, Any], owner: int) -> bool:
+             nonlocal selected_count
+-            if selected_count >= total_capacity or not owner_has_capacity(owner):
++            sample_rows = int(candidate["sample_hidden_rows"])
++            if selected_count >= total_capacity or not owner_has_capacity(
++                owner, sample_rows
++            ):
+                 return False
+             batch_idx = int(candidate["batch_idx"])
+-            max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
+-            if window_mode == "random":
+-                random_offset = self._speco_hash_int(
+-                    f"{candidate['sample_key']}:window", max_start_offset
+-                )
++            if full_window_mode:
++                selected_sample_rows[batch_idx] = sample_rows
+             else:
+-                random_offset = 0
+-            start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
+-            positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
++                max_start_offset = max(int(candidate["response_len"]) - hidden_rows, 0)
++                if window_mode == "random":
++                    random_offset = self._speco_hash_int(
++                        f"{candidate['sample_key']}:window", max_start_offset
++                    )
++                else:
++                    random_offset = 0
++                start = max(int(candidate["prompt_len"]) - 1, 0) + random_offset
++                positions = torch.arange(start, start + hidden_rows, dtype=torch.long)
++                hidden_positions[batch_idx, :] = positions
++                hidden_position_mask[batch_idx, :] = True
+             collect_mask[batch_idx] = True
+-            hidden_positions[batch_idx, :] = positions
+-            hidden_position_mask[batch_idx, :] = True
+             owner_rank[batch_idx] = owner
+             owner_counts[owner] += 1
+-            owner_token_counts[owner] += hidden_rows
++            owner_token_counts[owner] += sample_rows
+             selected_count += 1
+             return True
+ 
+@@ -5348,6 +5414,17 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+             )
+ 
+         selected_indices = collect_mask.nonzero(as_tuple=False).flatten().tolist()
++        if full_window_mode:
++            hidden_rows = max(selected_sample_rows.values(), default=0)
++            hidden_positions = torch.zeros(batch_size, hidden_rows, dtype=torch.long)
++            hidden_position_mask = torch.zeros(
++                batch_size, hidden_rows, dtype=torch.bool
++            )
++            for batch_idx, sample_rows in selected_sample_rows.items():
++                hidden_positions[batch_idx, :sample_rows] = torch.arange(
++                    0, sample_rows, dtype=torch.long
++                )
++                hidden_position_mask[batch_idx, :sample_rows] = True
+         if sync_aligned_collection:
+             if selected_indices:
+                 # Pin only after selection succeeds: empty/skipped collection
+@@ -5374,7 +5451,14 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                 owner_counts = torch.bincount(
+                     owner_rank[collect_mask], minlength=owner_count
+                 ).tolist()
+-                owner_token_counts = [count * hidden_rows for count in owner_counts]
++                if full_window_mode:
++                    owner_token_counts = [0 for _ in range(owner_count)]
++                    for batch_idx, sample_rows in selected_sample_rows.items():
++                        owner_token_counts[int(owner_rank[batch_idx].item())] += (
++                            sample_rows
++                        )
++                else:
++                    owner_token_counts = [count * hidden_rows for count in owner_counts]
+             eligible_owner_ranks = routed_owner_ranks
+         hard_counts = [
+             int((collect_mask & is_hard & (owner_rank == owner)).sum())
+@@ -5616,6 +5700,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+         response_mask_tensor = batch.batch.get("response_mask", None)
+         collect_mask = collect_plan["collect_mask"]
+         hidden_positions = collect_plan["hidden_positions"]
++        hidden_position_mask = collect_plan.get("hidden_position_mask")
+         owner_rank = collect_plan["owner_rank"]
+         prompt_lens = collect_plan["prompt_lens"]
+         response_lens = collect_plan["response_lens"]
+@@ -5700,7 +5785,12 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                 continue
+             prompt_len = int(prompt_lens[batch_idx])
+             response_len = int(response_lens[batch_idx])
+-            valid_positions = hidden_positions[batch_idx].reshape(-1)
++            row_positions = hidden_positions[batch_idx].reshape(-1)
++            if torch.is_tensor(hidden_position_mask):
++                row_mask = hidden_position_mask[batch_idx].bool().reshape(-1)
++                valid_positions = row_positions[row_mask]
++            else:
++                valid_positions = row_positions
+             valid_rows = int(valid_positions.numel())
+             if valid_rows <= 0:
+                 skipped_empty_positions += 1
+@@ -6117,7 +6207,7 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
              _get_nested(drafter_cfg, ("speculative_algorithm",), "") or ""
          ).upper()
          if (
@@ -5429,6 +6263,17 @@ index a6c790f..92a73b3 100644
              and resolve_drafter_hidden_states_layout(algorithm, training_cfg)
              == "dflash_aux_plus_last"
          ):
+@@ -8655,6 +8745,10 @@ class SpecoRayPPOTrainer(RayPPOTrainer):
+                 self._speco_oldlogprob_hidden_layout(),
+             )
+             tu.assign_non_tensor_data(batch_td, OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY, True)
++            if collect_plan.get("window_mode") == "full":
++                tu.assign_non_tensor_data(
++                    batch_td, OLD_LOGPROB_SPARSE_CAPTURE_KEY, True
++                )
+             # Pass the user's sequence_parallel setting through the batch,
+             # because MindSpeed repatch may override tf_config.sequence_parallel
+             # back to True even when the user sets it to False.
 diff --git a/verl_speco/trainer/standalone_batch_prepare.py b/verl_speco/trainer/standalone_batch_prepare.py
 index e6ccf9e..f06eea3 100644
 --- a/verl_speco/trainer/standalone_batch_prepare.py
@@ -5513,3 +6358,24 @@ index f8c101b..a35a57f 100644
              raise ValueError(
                  f"Token replay does not support drafter algorithm {self.algorithm!r}"
              )
+diff --git a/verl_speco/trainer/v1/speco_mixin.py b/verl_speco/trainer/v1/speco_mixin.py
+index bf040ce..7116e9e 100644
+--- a/verl_speco/trainer/v1/speco_mixin.py
++++ b/verl_speco/trainer/v1/speco_mixin.py
+@@ -1648,6 +1648,7 @@ class SpecoV1Mixin(V1BubbleMixin):
+             OLD_LOGPROB_HIDDEN_POSITIONS_KEY,
+             OLD_LOGPROB_OWNER_RANK_KEY,
+             OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY,
++            OLD_LOGPROB_SPARSE_CAPTURE_KEY,
+         )
+ 
+         nested_data, data_proto = self._speco_v1_batch_data(batch)
+@@ -1682,6 +1683,8 @@ class SpecoV1Mixin(V1BubbleMixin):
+             self._speco_oldlogprob_hidden_layout(),
+         )
+         tu.assign_non_tensor_data(control, OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY, True)
++        if collect_plan.get("window_mode") == "full":
++            tu.assign_non_tensor_data(control, OLD_LOGPROB_SPARSE_CAPTURE_KEY, True)
+         actor_megatron_cfg = self.config.actor_rollout_ref.actor.get("megatron", {})
+         tu.assign_non_tensor_data(
+             control,

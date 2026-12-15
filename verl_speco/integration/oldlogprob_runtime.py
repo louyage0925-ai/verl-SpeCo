@@ -46,6 +46,7 @@ OLD_LOGPROB_HIDDEN_POSITION_MASK_KEY = "speco_oldlogprob_hidden_position_mask"
 OLD_LOGPROB_OWNER_RANK_KEY = "speco_oldlogprob_owner_rank"
 OLD_LOGPROB_HIDDEN_STATES_KEY = "speco_oldlogprob_hidden_states"
 OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY = "speco_oldlogprob_hidden_object_ref"
+OLD_LOGPROB_SPARSE_CAPTURE_KEY = "speco_oldlogprob_sparse_capture"
 OLD_LOGPROB_HIDDEN_REFS_KEY = "speco_oldlogprob_hidden_refs"
 OLD_LOGPROB_HIDDEN_REF_META_KEY = "speco_oldlogprob_hidden_ref_meta"
 # PP>1 single-put path: the last stage ray.put()s the concatenated hidden
@@ -330,6 +331,30 @@ def _oldlogprob_hidden_object_ref_enabled(micro_batch: Any) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in {"", "0", "false", "no", "off", "n"}
     return bool(value)
+
+
+def _oldlogprob_sparse_capture_enabled(micro_batch: Any) -> bool:
+    value = False
+    try:
+        from verl.utils import tensordict_utils as tu
+
+        value = tu.get_non_tensor_data(
+            data=micro_batch, key=OLD_LOGPROB_SPARSE_CAPTURE_KEY, default=False
+        )
+    except Exception:  # noqa: BLE001
+        try:
+            value = micro_batch.get(OLD_LOGPROB_SPARSE_CAPTURE_KEY, False)
+        except Exception:  # noqa: BLE001
+            if _tensor_key_present(micro_batch, OLD_LOGPROB_SPARSE_CAPTURE_KEY):
+                value = micro_batch[OLD_LOGPROB_SPARSE_CAPTURE_KEY]
+    value = getattr(value, "data", value)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"", "0", "false", "no", "off", "n"}
+    return bool(value)
+
+
+def _sparse_capture_enabled(context: dict[str, Any]) -> bool:
+    return bool(context.get("sparse_sp_merge") or context.get("sparse_capture"))
 
 
 def _is_sparse_sp_non_source_context(context: dict[str, Any]) -> bool:
@@ -1431,6 +1456,10 @@ def _build_selection_context(
     if sp_size <= 1:
         compact_selected = False
     sparse_sp_merge = bool(object_ref_enabled and sp_size > 1)
+    sparse_capture = bool(
+        sparse_sp_merge
+        or (object_ref_enabled and _oldlogprob_sparse_capture_enabled(micro_batch))
+    )
     selected_batch_indices = [
         int(batch_idx)
         for batch_idx in range(int(batch_size))
@@ -1514,6 +1543,7 @@ def _build_selection_context(
         "output_batch_size": int(output_batch_size),
         "compact_selected": bool(compact_selected),
         "sparse_sp_merge": bool(sparse_sp_merge),
+        "sparse_capture": bool(sparse_capture),
         "selected_batch_indices": selected_batch_indices,
         "hidden_rows": int(hidden_rows),
         "local_positions": local_positions,
@@ -1764,7 +1794,7 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
         if hidden is None:
             return None
         if hidden.dim() == 3:
-            if context.get("sparse_sp_merge"):
+            if _sparse_capture_enabled(context):
                 empty_indices = torch.empty(0, dtype=torch.long, device=hidden.device)
                 (
                     hidden_batch_indices,
@@ -1806,7 +1836,7 @@ def _select_rows_from_local_hidden(context: dict[str, Any], hidden: Any):
                 f"got shape={tuple(hidden.shape)}"
             )
 
-        if context.get("sparse_sp_merge"):
+        if _sparse_capture_enabled(context):
             empty_indices = torch.empty(0, dtype=torch.long, device=hidden.device)
             local_positions, batch_indices, row_indices = (
                 _filter_selection_indices_for_hidden(context, hidden)
@@ -2124,6 +2154,8 @@ def _merge_sp_selected(context: dict[str, Any], selected: Any):
                 "batch_indices": batch_indices,
                 "row_indices": row_indices,
             }
+            return selected, None
+        if context.get("sparse_capture") and context.get("sp_group") is None:
             return selected, None
         owner_mask = _owner_mask_from_sparse_selected(context, selected)
         selected = _dense_selected_from_sparse(context, selected)
@@ -2948,6 +2980,10 @@ def _build_megatron_selection_context(
     if sp_size <= 1:
         compact_selected = False
     sparse_sp_merge = bool(object_ref_enabled and sp_size > 1)
+    sparse_capture = bool(
+        sparse_sp_merge
+        or (object_ref_enabled and _oldlogprob_sparse_capture_enabled(micro_batch))
+    )
     selected_batch_indices = [
         int(batch_idx)
         for batch_idx in range(int(batch_size))
@@ -3004,6 +3040,7 @@ def _build_megatron_selection_context(
         "output_batch_size": int(output_batch_size),
         "compact_selected": bool(compact_selected),
         "sparse_sp_merge": bool(sparse_sp_merge),
+        "sparse_capture": bool(sparse_capture),
         "selected_batch_indices": selected_batch_indices,
         "hidden_rows": int(hidden_rows),
         "local_positions": local_positions,

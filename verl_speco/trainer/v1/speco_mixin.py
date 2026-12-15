@@ -1648,6 +1648,7 @@ class SpecoV1Mixin(V1BubbleMixin):
             OLD_LOGPROB_HIDDEN_POSITIONS_KEY,
             OLD_LOGPROB_OWNER_RANK_KEY,
             OLD_LOGPROB_SOURCE_BATCH_INDICES_KEY,
+            OLD_LOGPROB_SPARSE_CAPTURE_KEY,
         )
 
         nested_data, data_proto = self._speco_v1_batch_data(batch)
@@ -1682,6 +1683,8 @@ class SpecoV1Mixin(V1BubbleMixin):
             self._speco_oldlogprob_hidden_layout(),
         )
         tu.assign_non_tensor_data(control, OLD_LOGPROB_HIDDEN_OBJECT_REF_KEY, True)
+        if collect_plan.get("window_mode") == "full":
+            tu.assign_non_tensor_data(control, OLD_LOGPROB_SPARSE_CAPTURE_KEY, True)
         actor_megatron_cfg = self.config.actor_rollout_ref.actor.get("megatron", {})
         tu.assign_non_tensor_data(
             control,
