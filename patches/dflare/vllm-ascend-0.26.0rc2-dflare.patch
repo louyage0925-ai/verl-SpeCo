@@ -12,10 +12,10 @@ index 9ee77d2..325ab2e 100644
      import vllm_ascend.patch.worker.patch_idex_310  # noqa
 diff --git a/vllm_ascend/patch/worker/patch_qwen3_dflare.py b/vllm_ascend/patch/worker/patch_qwen3_dflare.py
 new file mode 100644
-index 0000000..fdcdc65
+index 0000000..82b1914
 --- /dev/null
 +++ b/vllm_ascend/patch/worker/patch_qwen3_dflare.py
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,78 @@
 +#
 +# Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 +# This file is a part of the vllm-ascend project.
@@ -69,7 +69,11 @@ index 0000000..fdcdc65
 +    all_k_flat = all_k_normed.view(num_layers * num_ctx, kv_size)
 +    positions_repeated = context_positions.repeat(num_layers)
 +    tmpv = all_k_flat.clone()
-+    self.layers[0].self_attn.rotary_emb(positions_repeated, all_k_flat, tmpv)
++    rot_out = self.layers[0].self_attn.rotary_emb(
++        positions_repeated, all_k_flat, tmpv
++    )
++    if isinstance(rot_out, tuple) and len(rot_out) >= 1 and rot_out[0] is not None:
++        all_k_flat = rot_out[0]
 +    return all_k_flat
 +
 +

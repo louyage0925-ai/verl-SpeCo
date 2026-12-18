@@ -1,6 +1,6 @@
-# Qwen3-4B DFlare 昇腾 910B（8 卡）训练套件
+# Qwen3-4B DFlare 昇腾 910B（4 卡 / 8 卡）训练套件
 
-本目录提供 **Qwen3-4B + DFlare** 在 **Ascend 910B 8 卡（8 × 64 GB HBM）** 上按论文方法模式运行的全流程脚本，涵盖：离线 HuggingFace 数据集按比例抽样、二阶段训练（Stage 1 回复重生成与 9 层隐状态提取 + Stage 2 独立 Drafter 训练），以及在线 GRPO 协同训练。
+本目录提供 **Qwen3-4B + DFlare** 在 **Ascend 910B（4 卡 / 8 卡 × 64 GB HBM）** 上按论文方法模式运行的全流程脚本，涵盖：离线 HuggingFace 数据集按比例抽样、二阶段训练（Stage 1 回复重生成与 9 层隐状态提取 + Stage 2 独立 Drafter 训练）、在线 GRPO 协同训练，以及单机 4 卡流式冻结 Target 仅训练草稿模型。
 
 ---
 
@@ -8,11 +8,15 @@
 
 ```text
 examples/qwen3-4b-dflare/
-├── README.md                                  # 本使用说明
-├── 01_sample_offline_dataset.py               # 离线 HF 数据集流式按比例抽样（仅传采样数即可）
-├── 02_stage1_data_prep_npu_8card.sh           # 910B 8卡 Stage 1：目标模型回复重生成(T=0.6) + 9层隐状态提取
-├── 03_stage2_separate_training_npu_8card.sh   # 910B 8卡 Stage 2：DFlare 论文模式独立训练
-└── 04_online_rl_cotrain_npu_8card.sh          # 910B 8卡 在线 GRPO 协同训练（全序列 + 3072 上限）
+├── README.md                                        # 本使用说明
+├── 01_sample_offline_dataset.py                     # 离线 HF 数据集流式按比例抽样（仅传采样数即可）
+├── 02_stage1_data_prep_npu_4card.sh                 # 910B 4卡 Stage 1：4路 TP=1 回复重生成(T=0.6) + 9层隐状态提取
+├── 02_stage1_data_prep_npu_8card.sh                 # 910B 8卡 Stage 1：8路 TP=1 回复重生成(T=0.6) + 9层隐状态提取
+├── 03_stage2_separate_training_npu_4card.sh         # 910B 4卡 Stage 2：消费离线隐状态，4卡仅训练草稿模型
+├── 03_stage2_separate_training_npu_8card.sh         # 910B 8卡 Stage 2：消费离线隐状态，8卡仅训练草稿模型
+├── 04_online_rl_cotrain_npu_4card.sh                # 910B 4卡 在线 GRPO 协同训练（全序列 + 3072 上限）
+├── 04_online_rl_cotrain_npu_8card.sh                # 910B 8卡 在线 GRPO 协同训练（全序列 + 3072 上限）
+└── 05_streaming_online_drafter_only_npu_4card.sh    # 910B 4卡 单机流式：2卡冻结 Target vLLM + 2卡仅训练草稿（免落盘）
 ```
 
 端到端数据流：
@@ -105,30 +109,31 @@ python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py -n 100000 \
 
 ---
 
-## Step 2：二阶段训练 — Stage 1 离线数据制备（910B 8卡）
+## Step 2：二阶段训练 — Stage 1 离线数据制备（910B 4卡 / 8卡）
 
-脚本：`examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh`
+脚本：`02_stage1_data_prep_npu_4card.sh`（4 卡 `0..3`）/ `02_stage1_data_prep_npu_8card.sh`（8 卡 `0..7`）
 
-- 在 8 张 910B（`0..7`）上自动拉起 **8 路 `TP=1` 的 Qwen3-4B vLLM-Ascend 服务**，依次执行：
+- 自动按 `TP=1` 拉起 **4 路或 8 路 Qwen3-4B vLLM-Ascend 服务**，依次执行：
   1. `STAGE=responses`（Stage 1a）：按论文 `TEMPERATURE=0.6`、`PRODUCER_MAX_SEQUENCE_LENGTH=3072` 生成目标模型回复 JSONL。
   2. `STAGE=hidden`（Stage 1b）：开启 `method=extract_hidden_states` 提取 `[2,6,10,14,18,22,26,30,34]` 9 层原始隐状态，默认 `INCLUDE_FINAL_HIDDEN=false`（纯 CE 论文目标不需第 36 层，节省约 10% 磁盘与 I/O），产出 `standalone_raw_hidden` 目录。
 
 ```bash
+# 4 卡运行示例（8 卡替换为 02_stage1_data_prep_npu_8card.sh）
 MODEL_PATH=/models/Qwen3-4B \
 PROMPT_INPUT=/data/qwen3_4b_dflare_100k_prompts.jsonl \
 RESPONSE_OUTPUT=/data/qwen3_4b_dflare_100k_responses.jsonl \
 HIDDEN_OUTPUT_DIR=/data/qwen3_4b_dflare_100k_raw_hidden \
 STAGE=all \
-bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh
+bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh
 ```
 
 > 若 Step 1 采用了 `--mode keep_response`，可直接设置 `STAGE=hidden` 跳过 Stage 1a，把抽样文件填到 `RESPONSE_OUTPUT`。
 
 ---
 
-## Step 3：二阶段训练 — Stage 2 独立 DFlare 训练（910B 8卡，论文模式）
+## Step 3：二阶段训练 — Stage 2 独立 DFlare 训练（910B 4卡 / 8卡，论文模式）
 
-脚本：`examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh`
+脚本：`03_stage2_separate_training_npu_4card.sh`（4 卡）/ `03_stage2_separate_training_npu_8card.sh`（8 卡）
 
 核心配置与论文对齐：
 - **输入**：`DATA_SOURCE=saved_hidden`，`TRAIN_FILE` 指向 Stage 1b 生成的目录（不是 `manifest.jsonl` 文件）。
@@ -138,14 +143,25 @@ bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh
 - **优化器与调度**：AdamW，`lr=6e-4`，`global_cosine`，`warmup_ratio=0.04`，`min_lr_ratio=0.0`，`epochs=6`，步数自动按 `manifest.jsonl` 行数与全局 batch 计算。
 
 ```bash
+# 4 卡运行示例（4x4=GBS 16；设 BATCH_SIZE_PER_GPU=8 可达 GBS 32）
 DATA_SOURCE=saved_hidden \
 MODEL_PATH=/models/Qwen3-4B \
 TRAIN_FILE=/data/qwen3_4b_dflare_100k_raw_hidden \
-DRAFT_CKPTS_DIR=/checkpoints/qwen3_4b_dflare_stage2_npu_8card \
+DRAFT_CKPTS_DIR=/checkpoints/qwen3_4b_dflare_stage2_npu_4card \
 BATCH_SIZE_PER_GPU=4 \
 DFLARE_MAX_PACKED_LEN=3072 \
-bash examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh
+bash examples/qwen3-4b-dflare/03_stage2_separate_training_npu_4card.sh
 ```
+
+> **单机 4 卡免落盘流式模式（冻结 Target 仅训练草稿）**：
+> 若不想落盘 Stage 1 隐状态，可直接运行 `05_streaming_online_drafter_only_npu_4card.sh`（默认卡 `0,1` 跑 2 路冻结 Qwen3-4B vLLM 提取隐状态，卡 `2,3` 跑 2 卡 DDP 训练草稿模型）：
+> ```bash
+> MODEL_PATH=/models/Qwen3-4B \
+> TRAIN_FILE=/data/qwen3_4b_dflare_100k_prompts.jsonl \
+> ON_MISSING_RESPONSE=generate \
+> DRAFT_CKPTS_DIR=/checkpoints/qwen3_4b_dflare_streaming_npu_4card \
+> bash examples/qwen3-4b-dflare/05_streaming_online_drafter_only_npu_4card.sh
+> ```
 
 > **关于 Stage 2 的 `DFLARE_MAX_PACKED_LEN=3072` 与 `BATCH_SIZE_PER_GPU`**：
 > - `saved_hidden` 参考训练要求 `gradient_accumulation_steps=1`，因此全局 batch $= 8 \times \text{BATCH\_SIZE\_PER\_GPU}$（`4` → GBS=32，`8` → GBS=64）。
@@ -154,12 +170,12 @@ bash examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh
 
 ---
 
-## Step 4：在线 RL（GRPO）协同训练（910B 8卡，论文模式）
+## Step 4：在线 RL（GRPO）协同训练（910B 4卡 / 8卡，论文模式）
 
-脚本：`examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_8card.sh`
+脚本：`04_online_rl_cotrain_npu_4card.sh`（4 卡）/ `04_online_rl_cotrain_npu_8card.sh`（8 卡）
 
 核心配置与项目最新改造对齐：
-- **Qwen3-4B 8卡拓扑**：`GEN_TP=1`（8 路独立 vLLM-Ascend 推理副本，无跨卡 TP AllReduce 开销，可按需改 `GEN_TP=2`），`TRAIN_SP=2`（Ulysses SP=2；即便设 `TRAIN_SP=1`，底层 `OLD_LOGPROB_SPARSE_CAPTURE_KEY` 也能保持稀疏捕获）。
+- **Qwen3-4B 4卡 / 8卡拓扑**：`GEN_TP=1`（4 卡为 4 路独立推理副本、`data.train_batch_size=32`、`rollout.n=4`、`ROLLOUT_GPU_MEM_UTIL=0.65`；8 卡为 8 路副本、`train_batch_size=64`、`rollout.n=5`、`ROLLOUT_GPU_MEM_UTIL=0.70`），`TRAIN_SP=2`（Ulysses SP=2；即便设 `TRAIN_SP=1`，底层 `OLD_LOGPROB_SPARSE_CAPTURE_KEY` 也能保持稀疏捕获）。
 - **论文全序列采集默认开启（`DFLARE_FULL_SEQUENCE=1`）**：
   - `hidden_state_window_mode=full` + `dflare_max_window=0` + `max_collect_tokens_per_step_per_replica=0`
   - `HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=3072` + `DFLARE_MAX_PACKED_LEN=3072`（与论文 `max_sequence_length=3072` 及 `block_size=16` 精确对齐，杜绝长样本撑爆 64 GB HBM）
@@ -168,15 +184,16 @@ bash examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh
 - **910B 强制护栏**：`additional_config.weight_nz_mode=0`（SHM 原地热更新 `kv_proj_target` 必需）、`cudagraph_mode=FULL_DECODE_ONLY`（ACLGraph）、`is_offload_param/optimizer=True`、`park_hccl_after_drafter_training=True`、`publish_async=False`。
 
 ```bash
+# 4 卡运行示例（8 卡替换为 04_online_rl_cotrain_npu_8card.sh）
 MODEL_PATH=/models/Qwen3-4B \
-DRAFTER_PATH=/checkpoints/qwen3_4b_dflare_stage2_npu_8card/latest \
+DRAFTER_PATH=/checkpoints/qwen3_4b_dflare_stage2_npu_4card/latest \
 TRAIN_FILE=/data/rl_train.parquet \
 TEST_FILE=/data/rl_val.parquet \
-CKPTS_DIR=/checkpoints/qwen3_4b_dflare_online_rl_npu_8card \
+CKPTS_DIR=/checkpoints/qwen3_4b_dflare_online_rl_npu_4card \
 DFLARE_FULL_SEQUENCE=1 \
 HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=3072 \
 DFLARE_MAX_PACKED_LEN=3072 \
-bash examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_8card.sh
+bash examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_4card.sh
 ```
 
 > **说明**：在线 GRPO 的 `TRAIN_FILE` / `TEST_FILE` 需使用标准 verl RL Parquet 数据集（含 `prompt`、`data_source`、`reward_model` 等字段）。若希望在线阶段也启用论文 Eq. 6 渐进式 $\gamma$ 升温，额外传入 `DFLARE_GAMMA_SCHEDULE=linear` 即可。

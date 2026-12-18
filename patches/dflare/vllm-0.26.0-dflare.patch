@@ -1,9 +1,9 @@
 diff --git a/vllm/model_executor/models/qwen3_dflare.py b/vllm/model_executor/models/qwen3_dflare.py
 new file mode 100644
-index 0000000..dadd43f
+index 0000000..d096dbb
 --- /dev/null
 +++ b/vllm/model_executor/models/qwen3_dflare.py
-@@ -0,0 +1,724 @@
+@@ -0,0 +1,784 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -18,7 +18,10 @@ index 0000000..dadd43f
 +from vllm import _custom_ops as ops
 +from vllm.compilation.decorators import support_torch_compile
 +from vllm.config import CacheConfig, VllmConfig, get_current_vllm_config
-+from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.distributed import (
++    get_tensor_model_parallel_rank,
++    get_tensor_model_parallel_world_size,
++)
 +from vllm.logger import init_logger
 +from vllm.model_executor.layers.layernorm import RMSNorm
 +from vllm.model_executor.layers.linear import (
@@ -183,6 +186,59 @@ index 0000000..dadd43f
 +        return context_states.unsqueeze(0).expand(self.num_layers, -1, -1)
 +
 +
++class _ReplicatedKVTargetLinear(ReplicatedLinear):
++    """Fallback target KV projection when ``tp_size > total_num_kv_heads``.
++
++    Matches ``QKVParallelLinear`` KV-head replication semantics: each TP rank
++    holds ``num_kv_heads=1`` replicated across ``tp_size // total_kv``
++    consecutive ranks, accepting ``shard_id in (0, 1)`` for
++    ``(k_proj_target, v_proj_target)``.
++    """
++
++    def __init__(
++        self,
++        input_size: int,
++        total_num_kv_heads: int,
++        head_dim: int,
++        *,
++        bias: bool = False,
++        quant_config: QuantizationConfig | None = None,
++        prefix: str = "",
++    ) -> None:
++        self.total_num_kv_heads = int(total_num_kv_heads)
++        self.head_dim = int(head_dim)
++        tp_size = get_tensor_model_parallel_world_size()
++        tp_rank = get_tensor_model_parallel_rank()
++        self.kv_head_replica_ratio = tp_size // self.total_num_kv_heads
++        self.local_kv_head_idx = tp_rank // self.kv_head_replica_ratio
++        super().__init__(
++            input_size=input_size,
++            output_size=2 * self.head_dim,
++            bias=bias,
++            quant_config=quant_config,
++            prefix=prefix,
++        )
++        self.weight.weight_loader = self._kv_replica_weight_loader
++        if self.bias is not None:
++            self.bias.weight_loader = self._kv_replica_weight_loader
++
++    def _kv_replica_weight_loader(
++        self,
++        param: nn.Parameter,
++        loaded_weight: torch.Tensor,
++        loaded_shard_id: int | None = None,
++    ) -> None:
++        if loaded_shard_id not in (0, 1):
++            raise ValueError(
++                "Expected loaded_shard_id in (0, 1) for kv_proj_target, "
++                f"got {loaded_shard_id!r}"
++            )
++        start = self.local_kv_head_idx * self.head_dim
++        src = loaded_weight.narrow(0, start, self.head_dim)
++        dst = param.data.narrow(0, int(loaded_shard_id) * self.head_dim, self.head_dim)
++        dst.copy_(src)
++
++
 +class DFlareQwen3Attention(DFlashQwen3Attention):
 +    """DFlare attention with separate target-context KV projection."""
 +
@@ -225,25 +281,36 @@ index 0000000..dadd43f
 +        self.use_heterogeneous_kv = bool(use_heterogeneous_kv)
 +        if self.use_heterogeneous_kv:
 +            tp_size = get_tensor_model_parallel_world_size()
-+            if (
-+                self.total_num_kv_heads < tp_size
-+                or self.total_num_kv_heads % tp_size != 0
-+            ):
-+                raise ValueError(
-+                    "DFlare heterogeneous kv_proj_target requires "
-+                    f"num_key_value_heads ({self.total_num_kv_heads}) >= "
-+                    f"tp_size ({tp_size}) and divisible by tp_size."
-+                )
 +            total_kv_dim = self.total_num_kv_heads * self.head_dim
-+            self.kv_proj_target: MergedColumnParallelLinear | None = (
-+                MergedColumnParallelLinear(
++            if self.total_num_kv_heads >= tp_size:
++                if self.total_num_kv_heads % tp_size != 0:
++                    raise ValueError(
++                        "DFlare heterogeneous kv_proj_target requires "
++                        f"num_key_value_heads ({self.total_num_kv_heads}) "
++                        f"to be divisible by tp_size ({tp_size})."
++                    )
++                self.kv_proj_target: nn.Module | None = MergedColumnParallelLinear(
 +                    input_size=hidden_size,
 +                    output_sizes=[total_kv_dim, total_kv_dim],
 +                    bias=attention_bias,
 +                    quant_config=quant_config,
 +                    prefix=f"{prefix}.kv_proj_target",
 +                )
-+            )
++            else:
++                if tp_size % self.total_num_kv_heads != 0:
++                    raise ValueError(
++                        "DFlare heterogeneous kv_proj_target replication requires "
++                        f"tp_size ({tp_size}) to be divisible by "
++                        f"num_key_value_heads ({self.total_num_kv_heads})."
++                    )
++                self.kv_proj_target = _ReplicatedKVTargetLinear(
++                    input_size=hidden_size,
++                    total_num_kv_heads=self.total_num_kv_heads,
++                    head_dim=self.head_dim,
++                    bias=attention_bias,
++                    quant_config=quant_config,
++                    prefix=f"{prefix}.kv_proj_target",
++                )
 +        else:
 +            self.kv_proj_target = None
 +
@@ -388,9 +455,7 @@ index 0000000..dadd43f
 +                    self.config,
 +                    drafter_config,
 +                    "num_context_layers",
-+                    _dflare_cfg_get(
-+                        self.config, drafter_config, "num_target_layers", 9
-+                    ),
++                    9,
 +                )
 +            )
 +        self.target_hidden_size = int(
@@ -551,15 +616,10 @@ index 0000000..dadd43f
 +            normed_i = self.hidden_norm(per_layer_context[i])
 +            if attn.kv_proj_target is not None:
 +                kv_i, _ = attn.kv_proj_target(normed_i)
++                k_i, v_i = kv_i.split([kv_size, kv_size], dim=-1)
 +            else:
-+                kv_weight = attn.qkv_proj.weight[attn.q_size :]
-+                kv_bias = (
-+                    attn.qkv_proj.bias[attn.q_size :]
-+                    if attn.qkv_proj.bias is not None
-+                    else None
-+                )
-+                kv_i = F.linear(normed_i, kv_weight, kv_bias)
-+            k_i, v_i = kv_i.split([kv_size, kv_size], dim=-1)
++                qkv_i, _ = attn.qkv_proj(normed_i)
++                _, k_i, v_i = qkv_i.split([attn.q_size, kv_size, kv_size], dim=-1)
 +            all_k[i].copy_(k_i.view(num_ctx, num_kv_heads, head_dim))
 +            all_v[i].copy_(v_i.view(num_ctx, num_kv_heads, head_dim))
 +        return all_k, all_v

@@ -246,7 +246,9 @@ def apply_dflare_ascend_context_k_norm_and_rope(
     all_k_flat = all_k_normed.view(num_layers * num_ctx, kv_size)
     positions_repeated = context_positions.repeat(num_layers)
     tmpv = all_k_flat.clone()
-    rotary_emb(positions_repeated, all_k_flat, tmpv)
+    rot_out = rotary_emb(positions_repeated, all_k_flat, tmpv)
+    if isinstance(rot_out, tuple) and len(rot_out) >= 1 and rot_out[0] is not None:
+        all_k_flat = rot_out[0]
     return all_k_flat.view(num_layers, num_ctx, nkv, hd)
 
 

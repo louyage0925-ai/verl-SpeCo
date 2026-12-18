@@ -443,6 +443,32 @@ def test_dflare_auto_config_and_factory_registration(tmp_path) -> None:
     assert loaded.num_context_layers == 9
     assert loaded.target_layer_ids == [1, 5, 9, 13, 17, 21, 25, 29, 33]
 
+    # Saving an online-trained checkpoint must preserve runtime model_type="qwen3"
+    # and mirror updated DFlare fields into dflash_config without leaking internals.
+    loaded.block_size = 8
+    exported = loaded.to_diff_dict()
+    assert exported["model_type"] == "qwen3"
+    assert exported["architectures"] == ["DFlareDraftModel"]
+    assert exported["block_size"] == 8
+    assert exported["dflash_config"]["block_size"] == 8
+    assert "_source_checkpoint_config" not in exported
+
+    # External HF checkpoints omitting target_hidden_size inherit hidden_size cleanly.
+    ext_cfg = DFlareConfig.from_dflare_dict(
+        {
+            "architectures": ["DFlareDraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 2560,
+            "num_hidden_layers": 7,
+            "dflash_config": {
+                "block_size": 16,
+                "target_layer_ids": [1, 5, 9, 13, 17, 21, 25, 29, 33],
+            },
+        }
+    )
+    assert ext_cfg.target_hidden_size == 2560
+    assert ext_cfg.to_dict()["model_type"] == "qwen3"
+
 
 def test_dflare_max_window_zero_and_none_keep_full_sequence() -> None:
     torch = pytest.importorskip("torch")

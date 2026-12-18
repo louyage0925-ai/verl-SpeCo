@@ -118,6 +118,21 @@ def test_ascend_context_k_norm_and_rope_uses_per_layer_norm_and_non_none_tmpv() 
     assert out.shape == (num_layers, num_ctx, nkv, hd)
     assert torch.allclose(out[1], all_k[1] * 2.0 + 1.0)
 
+    # Also verify out-of-place rotary_emb (returning a new tensor without mutating input).
+    def fake_out_of_place_rotary_emb(pos, q_or_k, key):
+        assert key is not None
+        assert pos.shape[0] == num_layers * num_ctx
+        return q_or_k + 2.0, key
+
+    out_oop = apply_dflare_ascend_context_k_norm_and_rope(
+        all_k,
+        positions,
+        [make_k_norm(i) for i in range(num_layers)],
+        fake_out_of_place_rotary_emb,
+    )
+    assert out_oop.shape == (num_layers, num_ctx, nkv, hd)
+    assert torch.allclose(out_oop[1], all_k[1] * 2.0 + 2.0)
+
 
 def test_npu_dflare_engine_contract_enforces_weight_nz_mode_zero() -> None:
     drafter_cfg = {

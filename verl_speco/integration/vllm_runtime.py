@@ -5899,7 +5899,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
         )
         if "dspark" in model_type:
             return "dspark"
-        if "dflash" in model_type:
+        if "dflash" in model_type or "dflare" in model_type:
             return "dflash"
         if "eagle3" in model_type:
             return "eagle3"

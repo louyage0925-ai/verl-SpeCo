@@ -1,3 +1,3313 @@
+diff --git a/examples/qwen3-4b-dflare/01_sample_offline_dataset.py b/examples/qwen3-4b-dflare/01_sample_offline_dataset.py
+new file mode 100755
+index 0000000..2b6b90e
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/01_sample_offline_dataset.py
+@@ -0,0 +1,1307 @@
++#!/usr/bin/env python3
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++"""Proportional offline dataset sampler for DFlare paper HuggingFace corpora.
++
++Designed so you can pass ONLY the desired sample count (e.g., ``100000`` or
++``-n 100000``), and each downloaded HuggingFace dataset is sampled automatically
++according to predefined paper proportions (with exact shortfall redistribution
++when a smaller dataset like CodeAlpaca-20K has fewer rows than its nominal share).
++
++Uses O(K) streaming Algorithm-R reservoir sampling so multi-million-row local
++HuggingFace snapshots (Parquet/JSONL/JSON/Arrow or ``datasets.save_to_disk``)
++never need to be loaded fully into RAM.
++
++Outputs UTF-8 JSONL (or Parquet) directly compatible with:
++  - ``verl_speco.standalone_data_generate`` (Stage 1a response regeneration & Stage 1b hidden extraction)
++  - ``verl_speco.standalone_tq_training_launcher`` (Stage 2 standalone training, supports ``shuffle=true``)
++
++Quickstart:
++  1) Configure your local HF dataset directory once via ``DEFAULT_DATA_ROOT`` below
++     (or env ``DFLARE_HF_DATA_ROOT`` / CLI ``--data-root``), then pass ONLY the sample count:
++       python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py 100000
++
++  2) Specify root directory and sample count (uses default DFlare 2.4M paper mixture ratios):
++       python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py 100000 --data-root /data/hf
++
++  3) Switch preset mixture (``dflare_2.4m`` | ``dflare_800k`` | ``dflare_ablation``):
++       python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py -n 80000 --preset dflare_800k --data-root /data/hf
++
++  4) Override custom paths and ratios inline (``name=path@ratio`` or ``--ratios``):
++       python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py -n 100000 \
++         --source nemotron_v2=/data/hf/Nemotron-Post-Training-Dataset-v2@0.45 \
++         --source step35_sft=/data/hf/Step-3.5-Flash-SFT@0.45 \
++         --source codealpaca=/data/hf/CodeAlpaca_20K@0.10 \
++         --output /data/dflare_100k_prompts.jsonl
++"""
++
++from __future__ import annotations
++
++import argparse
++import glob
++import hashlib
++import json
++import logging
++import os
++import random
++import sys
++from dataclasses import dataclass
++from pathlib import Path
++from typing import Any, Iterator, Mapping, Sequence
++
++logger = logging.getLogger("sample_dflare_offline_dataset")
++
++# ---------------------------------------------------------------------------
++# User-configurable local HuggingFace dataset root & paper mixture presets.
++# Edit DEFAULT_DATA_ROOT or the relative paths once, then run:
++#   python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py 100000
++# ---------------------------------------------------------------------------
++DEFAULT_DATA_ROOT = os.environ.get("DFLARE_HF_DATA_ROOT", "/data/hf")
++
++# Each preset entry is: (source_name, candidate_relative_paths, ratio)
++# Ratios are normalized automatically and shortfalls from smaller datasets
++# (e.g. CodeAlpaca-20K) are redistributed proportionally across remaining sources.
++PRESET_MIXTURES: dict[str, list[tuple[str, tuple[str, ...], float]]] = {
++    # DFlare paper 2.4M main training corpus:
++    #   NVIDIA Nemotron-Post-Training-Dataset-v2 + Step-3.5-Flash-SFT + CodeAlpaca
++    "dflare_2.4m": [
++        (
++            "nemotron_v2",
++            (
++                "Nemotron-Post-Training-Dataset-v2",
++                "nvidia/Nemotron-Post-Training-Dataset-v2",
++            ),
++            0.45,
++        ),
++        (
++            "step35_sft",
++            (
++                "Step-3.5-Flash-SFT",
++                "stepfun-ai/Step-3.5-Flash-SFT",
++            ),
++            0.45,
++        ),
++        (
++            "codealpaca",
++            (
++                "CodeAlpaca_20K",
++                "CodeAlpaca-20k",
++                "HuggingFaceH4/CodeAlpaca_20K",
++                "sahil2801/CodeAlpaca-20k",
++                "evol-codealpaca-v1",
++            ),
++            0.10,
++        ),
++    ],
++    # DFlare / DFlash 800K baseline mixture:
++    #   Nemotron-Post-Training-Dataset-v2 (chat / code / math) + CodeAlpaca
++    "dflare_800k": [
++        (
++            "nemotron_chat",
++            (
++                "Nemotron-Post-Training-Dataset-v2/data/chat*.parquet",
++                "nvidia/Nemotron-Post-Training-Dataset-v2/data/chat*.parquet",
++                "nemotron_chat",
++            ),
++            0.30,
++        ),
++        (
++            "nemotron_code",
++            (
++                "Nemotron-Post-Training-Dataset-v2/data/code*.parquet",
++                "nvidia/Nemotron-Post-Training-Dataset-v2/data/code*.parquet",
++                "nemotron_code",
++            ),
++            0.30,
++        ),
++        (
++            "nemotron_math",
++            (
++                "Nemotron-Post-Training-Dataset-v2/data/math*.parquet",
++                "nvidia/Nemotron-Post-Training-Dataset-v2/data/math*.parquet",
++                "nemotron_math",
++            ),
++            0.30,
++        ),
++        (
++            "codealpaca",
++            (
++                "CodeAlpaca_20K",
++                "CodeAlpaca-20k",
++                "HuggingFaceH4/CodeAlpaca_20K",
++                "sahil2801/CodeAlpaca-20k",
++                "evol-codealpaca-v1",
++            ),
++            0.10,
++        ),
++    ],
++    # DFlare paper ablation mixture: UltraChat + ShareGPT (50% / 50%)
++    "dflare_ablation": [
++        (
++            "ultrachat",
++            (
++                "ultrachat_200k",
++                "HuggingFaceH4/ultrachat_200k",
++                "ultrachat",
++            ),
++            0.50,
++        ),
++        (
++            "sharegpt",
++            (
++                "ShareGPT",
++                "sharegpt",
++                "ShareGPT_Vicuna_unfiltered",
++            ),
++            0.50,
++        ),
++    ],
++}
++
++_ROLE_MAP = {
++    "human": "user",
++    "user": "user",
++    "gpt": "assistant",
++    "assistant": "assistant",
++    "model": "assistant",
++    "bot": "assistant",
++    "system": "system",
++    "tool": "tool",
++}
++_SUPPORTED_EXTENSIONS = {".parquet", ".pq", ".jsonl", ".json", ".arrow"}
++
++
++@dataclass(frozen=True)
++class SourceSpec:
++    name: str
++    path_expr: str
++    count: int = 0  # >0: explicit fixed count
++    ratio: float | None = None  # >0: relative sampling ratio
++
++
++def _parse_source_spec(raw: str, index: int) -> SourceSpec:
++    """Parse ``[name=]path[@ratio|:count]``."""
++    text = raw.strip()
++    if not text:
++        raise ValueError("Empty --source specification")
++
++    if "=" in text:
++        name, rest = text.split("=", 1)
++        name = name.strip()
++    else:
++        name = ""
++        rest = text
++
++    count = 0
++    ratio: float | None = None
++    if "@" in rest:
++        maybe_path, maybe_ratio = rest.rsplit("@", 1)
++        try:
++            parsed_ratio = float(maybe_ratio.strip())
++            if parsed_ratio <= 0:
++                raise ValueError(f"Ratio must be positive in --source {raw!r}")
++            rest = maybe_path
++            ratio = parsed_ratio
++        except ValueError:
++            pass
++    elif ":" in rest:
++        maybe_path, maybe_count = rest.rsplit(":", 1)
++        if maybe_count.strip().isdigit():
++            rest = maybe_path
++            count = int(maybe_count.strip())
++
++    path_expr = rest.strip()
++    if not path_expr:
++        raise ValueError(f"Missing path in --source {raw!r}")
++    if not name:
++        cleaned = path_expr.rstrip("/")
++        name = Path(cleaned).stem if not any(c in cleaned for c in "*?[") else f"src{index}"
++        name = name or f"src{index}"
++    return SourceSpec(name=name, path_expr=path_expr, count=count, ratio=ratio)
++
++
++def _resolve_preset_sources(preset: str, data_root: str) -> list[SourceSpec]:
++    if preset not in PRESET_MIXTURES:
++        raise ValueError(
++            f"Unknown preset {preset!r}; choose from {sorted(PRESET_MIXTURES)}"
++        )
++    root = Path(os.path.expanduser(data_root))
++    specs: list[SourceSpec] = []
++    missing: list[str] = []
++    for name, candidates, ratio in PRESET_MIXTURES[preset]:
++        found_expr: str | None = None
++        for rel in candidates:
++            full = str(root / rel)
++            if any(ch in full for ch in ("*", "?", "[")):
++                if glob.glob(full, recursive=True):
++                    found_expr = full
++                    break
++            elif Path(full).exists():
++                found_expr = full
++                break
++        if found_expr is None:
++            missing.append(f"{name} (checked under {root}: {list(candidates)})")
++        else:
++            specs.append(SourceSpec(name=name, path_expr=found_expr, ratio=ratio))
++    if not specs:
++        raise FileNotFoundError(
++            f"No datasets for preset {preset!r} found under --data-root={root}.\n"
++            + "\n".join(f"  - missing {m}" for m in missing)
++            + "\nSet --data-root / DFLARE_HF_DATA_ROOT or pass explicit --source entries."
++        )
++    if missing:
++        logger.warning(
++            "Some preset %r datasets were not found under %s and will be skipped "
++            "(remaining ratios will be renormalized):\n  - %s",
++            preset,
++            root,
++            "\n  - ".join(missing),
++        )
++    return specs
++
++
++def _is_hf_disk_dataset(path: Path) -> bool:
++    return path.is_dir() and (
++        (path / "dataset_info.json").is_file() or (path / "dataset_dict.json").is_file()
++    )
++
++
++def _discover_files(path_expr: str, split_filter: str | None) -> tuple[str, list[Path]]:
++    """Return ``(kind, paths)`` where kind is ``hf_disk`` or ``files``."""
++    expanded = os.path.expanduser(path_expr)
++    if any(ch in expanded for ch in ("*", "?", "[")):
++        matched = sorted(Path(p) for p in glob.glob(expanded, recursive=True))
++        files = [
++            p
++            for p in matched
++            if p.is_file() and p.suffix.lower() in _SUPPORTED_EXTENSIONS
++        ]
++        if not files:
++            raise FileNotFoundError(f"Glob pattern matched no dataset files: {path_expr}")
++        return "files", files
++
++    path = Path(expanded)
++    if not path.exists():
++        raise FileNotFoundError(f"Dataset path not found: {path}")
++
++    if _is_hf_disk_dataset(path):
++        return "hf_disk", [path]
++
++    if path.is_file():
++        return "files", [path]
++
++    files: list[Path] = []
++    for root, dirs, filenames in os.walk(path):
++        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
++        for fname in sorted(filenames):
++            if fname.startswith("."):
++                continue
++            fpath = Path(root) / fname
++            if fpath.suffix.lower() not in _SUPPORTED_EXTENSIONS:
++                continue
++            if split_filter:
++                rel_lower = str(fpath.relative_to(path)).lower()
++                if split_filter.lower() not in rel_lower:
++                    continue
++            files.append(fpath)
++
++    if not files:
++        raise FileNotFoundError(
++            f"No supported dataset files ({sorted(_SUPPORTED_EXTENSIONS)}) found under "
++            f"{path} (split_filter={split_filter!r})"
++        )
++    return "files", files
++
++
++def _iter_parquet_rows(path: Path, batch_size: int = 8192) -> Iterator[dict[str, Any]]:
++    try:
++        import pyarrow.parquet as pq
++    except ImportError as exc:
++        raise RuntimeError(
++            "Reading Parquet files requires pyarrow (`pip install pyarrow`)."
++        ) from exc
++
++    pf = pq.ParquetFile(path)
++    for batch in pf.iter_batches(batch_size=batch_size):
++        for row in batch.to_pylist():
++            if isinstance(row, dict):
++                yield row
++
++
++def _iter_arrow_rows(path: Path) -> Iterator[dict[str, Any]]:
++    try:
++        import pyarrow as pa
++    except ImportError as exc:
++        raise RuntimeError(
++            "Reading Arrow files requires pyarrow (`pip install pyarrow`)."
++        ) from exc
++
++    with pa.memory_map(str(path), "rb") as source:
++        try:
++            reader = pa.ipc.open_stream(source)
++            for batch in reader:
++                for row in batch.to_pylist():
++                    if isinstance(row, dict):
++                        yield row
++        except pa.ArrowInvalid:
++            reader = pa.ipc.open_file(source)
++            for idx in range(reader.num_record_batches):
++                for row in reader.get_batch(idx).to_pylist():
++                    if isinstance(row, dict):
++                        yield row
++
++
++def _iter_jsonl_or_json_rows(path: Path) -> Iterator[dict[str, Any]]:
++    if path.suffix.lower() == ".jsonl":
++        with path.open("r", encoding="utf-8") as fh:
++            for line_no, line in enumerate(fh, start=1):
++                line = line.strip()
++                if not line:
++                    continue
++                try:
++                    obj = json.loads(line)
++                except json.JSONDecodeError as exc:
++                    logger.warning("Skipping invalid JSON at %s:%d: %s", path, line_no, exc)
++                    continue
++                if isinstance(obj, dict):
++                    yield obj
++        return
++
++    with path.open("r", encoding="utf-8") as fh:
++        first_non_ws = ""
++        while True:
++            ch = fh.read(1)
++            if not ch:
++                break
++            if not ch.isspace():
++                first_non_ws = ch
++                break
++        fh.seek(0)
++        if first_non_ws == "[":
++            data = json.load(fh)
++            if isinstance(data, list):
++                for item in data:
++                    if isinstance(item, dict):
++                        yield item
++        else:
++            for line_no, line in enumerate(fh, start=1):
++                line = line.strip()
++                if not line:
++                    continue
++                try:
++                    obj = json.loads(line)
++                except json.JSONDecodeError as exc:
++                    logger.warning("Skipping invalid JSON at %s:%d: %s", path, line_no, exc)
++                    continue
++                if isinstance(obj, dict):
++                    yield obj
++
++
++def _iter_hf_disk_rows(path: Path, split_filter: str | None) -> Iterator[dict[str, Any]]:
++    try:
++        from datasets import Dataset, DatasetDict, load_from_disk
++    except ImportError as exc:
++        raise RuntimeError(
++            "Reading HuggingFace save_to_disk directories requires `datasets` "
++            "(`pip install datasets`)."
++        ) from exc
++
++    obj = load_from_disk(str(path))
++    if isinstance(obj, DatasetDict):
++        splits = list(obj.keys())
++        if split_filter:
++            matched = [s for s in splits if split_filter.lower() in s.lower()]
++            if not matched:
++                raise ValueError(
++                    f"Split filter {split_filter!r} matched none of {splits} in {path}"
++                )
++            splits = matched
++        for split_name in splits:
++            for row in obj[split_name]:
++                if isinstance(row, dict):
++                    yield row
++    elif isinstance(obj, Dataset):
++        for row in obj:
++            if isinstance(row, dict):
++                yield row
++
++
++def iter_source_rows(spec: SourceSpec, split_filter: str | None) -> Iterator[dict[str, Any]]:
++    kind, paths = _discover_files(spec.path_expr, split_filter)
++    if kind == "hf_disk":
++        logger.info("[%s] Loading HF disk dataset: %s", spec.name, paths[0])
++        yield from _iter_hf_disk_rows(paths[0], split_filter)
++        return
++
++    logger.info("[%s] Streaming %d file(s) from %s", spec.name, len(paths), spec.path_expr)
++    for fpath in paths:
++        suffix = fpath.suffix.lower()
++        if suffix in {".parquet", ".pq"}:
++            yield from _iter_parquet_rows(fpath)
++        elif suffix == ".arrow":
++            yield from _iter_arrow_rows(fpath)
++        else:
++            yield from _iter_jsonl_or_json_rows(fpath)
++
++
++def _extract_text(value: Any) -> str:
++    if isinstance(value, str):
++        return value
++    if isinstance(value, list):
++        parts: list[str] = []
++        for item in value:
++            if isinstance(item, str):
++                parts.append(item)
++            elif isinstance(item, Mapping) and isinstance(item.get("text"), str):
++                parts.append(item["text"])
++        return "".join(parts)
++    return ""
++
++
++def _clean_role_sequence(messages: list[dict[str, str]]) -> list[dict[str, str]]:
++    """Mirror verl_speco.data.parse.clean_conversation_roles ordering rules."""
++    cleaned: list[dict[str, str]] = []
++    prev_role: str | None = None
++    for msg in messages:
++        role = msg["role"]
++        content = msg["content"]
++        if not content.strip():
++            continue
++        if prev_role is None:
++            if role not in {"user", "system"}:
++                continue
++        elif prev_role == "system" and role != "user":
++            continue
++        elif role == "tool" and prev_role not in {"assistant", "tool"}:
++            continue
++        elif role == "assistant" and prev_role not in {"user", "tool"}:
++            continue
++        elif role == "user" and prev_role == "user":
++            cleaned[-1] = {
++                "role": "user",
++                "content": cleaned[-1]["content"] + "\n\n" + content,
++            }
++            continue
++        cleaned.append({"role": role, "content": content})
++        prev_role = role
++    return cleaned
++
++
++def _extract_messages(row: Mapping[str, Any]) -> list[dict[str, str]] | None:
++    """Normalize diverse HF dataset schemas into ``[{"role", "content"}, ...]``."""
++    for key, role_keys, content_keys in (
++        ("messages", ("role", "from"), ("content", "value", "text")),
++        ("conversation", ("role", "from"), ("content", "value", "text")),
++        ("conversations", ("from", "role"), ("value", "content", "text")),
++    ):
++        raw_list = row.get(key)
++        if isinstance(raw_list, str):
++            try:
++                raw_list = json.loads(raw_list)
++            except json.JSONDecodeError:
++                raw_list = None
++        if isinstance(raw_list, (list, tuple)) and raw_list:
++            msgs: list[dict[str, str]] = []
++            sys_prompt = row.get("system_prompt") or row.get("system")
++            if isinstance(sys_prompt, str) and sys_prompt.strip():
++                first = raw_list[0] if isinstance(raw_list[0], Mapping) else {}
++                first_role = str(first.get("role") or first.get("from") or "").strip().lower()
++                if first_role != "system":
++                    msgs.append({"role": "system", "content": sys_prompt.strip()})
++            for item in raw_list:
++                if not isinstance(item, Mapping):
++                    continue
++                raw_role = None
++                for rk in role_keys:
++                    if item.get(rk):
++                        raw_role = str(item[rk]).strip().lower()
++                        break
++                role = _ROLE_MAP.get(raw_role or "", "")
++                if not role:
++                    continue
++                raw_content = ""
++                for ck in content_keys:
++                    if item.get(ck) is not None:
++                        raw_content = _extract_text(item[ck])
++                        if raw_content:
++                            break
++                reasoning = item.get("reasoning_content") or item.get("reasoning")
++                if (
++                    role == "assistant"
++                    and isinstance(reasoning, str)
++                    and reasoning.strip()
++                    and "<think>" not in raw_content
++                ):
++                    raw_content = f"<think>\n{reasoning.strip()}\n</think>\n\n{raw_content}"
++                if raw_content.strip():
++                    msgs.append({"role": role, "content": raw_content})
++            cleaned = _clean_role_sequence(msgs)
++            if cleaned:
++                return cleaned
++
++    if isinstance(row.get("instruction"), str) and row["instruction"].strip():
++        msgs = []
++        sys_prompt = row.get("system") or row.get("system_prompt")
++        if isinstance(sys_prompt, str) and sys_prompt.strip():
++            msgs.append({"role": "system", "content": sys_prompt.strip()})
++        instruction = row["instruction"].strip()
++        extra_input = row.get("input")
++        if isinstance(extra_input, str) and extra_input.strip():
++            user_text = f"{instruction}\n\n{extra_input.strip()}"
++        else:
++            user_text = instruction
++        msgs.append({"role": "user", "content": user_text})
++        output = row.get("output") or row.get("response") or row.get("completion")
++        if isinstance(output, str) and output.strip():
++            msgs.append({"role": "assistant", "content": output})
++        return _clean_role_sequence(msgs)
++
++    prompt = row.get("prompt")
++    if isinstance(prompt, list) and prompt:
++        msgs = []
++        for item in prompt:
++            if isinstance(item, Mapping):
++                role = _ROLE_MAP.get(str(item.get("role", "")).strip().lower(), "")
++                content = _extract_text(item.get("content"))
++                if role and content.strip():
++                    msgs.append({"role": role, "content": content})
++        response = row.get("response") or row.get("completion") or row.get("output")
++        if isinstance(response, str) and response.strip():
++            msgs.append({"role": "assistant", "content": response})
++        cleaned = _clean_role_sequence(msgs)
++        if cleaned:
++            return cleaned
++    if isinstance(prompt, str) and prompt.strip():
++        msgs = [{"role": "user", "content": prompt.strip()}]
++        response = row.get("response") or row.get("completion") or row.get("output")
++        if isinstance(response, str) and response.strip():
++            msgs.append({"role": "assistant", "content": response})
++        return _clean_role_sequence(msgs)
++
++    question = row.get("question") or row.get("problem") or row.get("query")
++    if isinstance(question, str) and question.strip():
++        msgs = [{"role": "user", "content": question.strip()}]
++        answer = row.get("answer") or row.get("solution")
++        if isinstance(answer, str) and answer.strip():
++            msgs.append({"role": "assistant", "content": answer})
++        return _clean_role_sequence(msgs)
++
++    return None
++
++
++def _normalize_record(
++    row: Mapping[str, Any],
++    *,
++    source_name: str,
++    mode: str,
++    first_turn_only: bool,
++    min_prompt_chars: int,
++    max_prompt_chars: int,
++    max_response_chars: int,
++    category_filter: set[str] | None,
++) -> dict[str, Any] | None:
++    if category_filter:
++        cat = str(
++            row.get("category") or row.get("domain") or row.get("subset") or ""
++        ).strip().lower()
++        if cat not in category_filter:
++            return None
++
++    messages = _extract_messages(row)
++    if not messages:
++        return None
++
++    if first_turn_only:
++        trimmed: list[dict[str, str]] = []
++        seen_user = False
++        for msg in messages:
++            if msg["role"] == "system" and not trimmed:
++                trimmed.append(msg)
++            elif msg["role"] == "user" and not seen_user:
++                trimmed.append(msg)
++                seen_user = True
++            elif msg["role"] == "assistant" and seen_user:
++                trimmed.append(msg)
++                break
++        messages = trimmed
++
++    if mode == "prompt_only":
++        while messages and messages[-1]["role"] == "assistant":
++            messages = messages[:-1]
++        if not messages or not any(m["role"] == "user" for m in messages):
++            return None
++        prompt_msgs = messages
++        response_text = None
++    else:
++        if len(messages) < 2 or messages[-1]["role"] != "assistant":
++            return None
++        prompt_msgs = messages[:-1]
++        response_text = messages[-1]["content"]
++        if not any(m["role"] == "user" for m in prompt_msgs):
++            return None
++        if max_response_chars > 0 and len(response_text) > max_response_chars:
++            return None
++
++    prompt_chars = sum(len(m["content"]) for m in prompt_msgs)
++    if prompt_chars < min_prompt_chars:
++        return None
++    if max_prompt_chars > 0 and prompt_chars > max_prompt_chars:
++        return None
++
++    record: dict[str, Any] = {
++        "prompt": prompt_msgs,
++        "source": source_name,
++    }
++    if response_text is not None:
++        record["response"] = response_text
++    if row.get("category") is not None:
++        record["category"] = str(row["category"])
++    return record
++
++
++def _prompt_fingerprint(prompt_msgs: Sequence[Mapping[str, str]]) -> bytes:
++    canonical = json.dumps(prompt_msgs, ensure_ascii=False, separators=(",", ":"))
++    return hashlib.blake2b(canonical.encode("utf-8"), digest_size=16).digest()
++
++
++def _allocate_proportional_quotas(total: int, weights: Sequence[float]) -> list[int]:
++    """Largest-remainder proportional integer allocation summing exactly to ``total``."""
++    if total <= 0 or not weights:
++        return [0 for _ in weights]
++    weight_sum = sum(weights)
++    if weight_sum <= 0:
++        raise ValueError("Sum of sampling weights must be positive")
++    raw = [total * (w / weight_sum) for w in weights]
++    floors = [int(x) for x in raw]
++    remainder = total - sum(floors)
++    order = sorted(
++        range(len(weights)),
++        key=lambda i: (raw[i] - floors[i], weights[i], -i),
++        reverse=True,
++    )
++    for idx in order[:remainder]:
++        floors[idx] += 1
++    return floors
++
++
++def _reservoir_sample_source(
++    spec: SourceSpec,
++    *,
++    quota: int,
++    rng: random.Random,
++    split_filter: str | None,
++    mode: str,
++    first_turn_only: bool,
++    min_prompt_chars: int,
++    max_prompt_chars: int,
++    max_response_chars: int,
++    category_filter: set[str] | None,
++    deduplicate: bool,
++    exclude_hashes: set[bytes] | None,
++    tokenizer: Any | None,
++    max_prompt_tokens: int,
++    max_total_tokens: int,
++) -> tuple[list[dict[str, Any]], dict[str, int], set[bytes]]:
++    """Stream rows from one source with O(quota) Algorithm-R reservoir sampling."""
++    reservoir: list[dict[str, Any]] = []
++    source_seen: set[bytes] = set()
++    stats = {
++        "raw_rows": 0,
++        "valid_rows": 0,
++        "dedup_dropped": 0,
++        "token_dropped": 0,
++        "sampled_rows": 0,
++    }
++
++    for raw_row in iter_source_rows(spec, split_filter):
++        stats["raw_rows"] += 1
++        rec = _normalize_record(
++            raw_row,
++            source_name=spec.name,
++            mode=mode,
++            first_turn_only=first_turn_only,
++            min_prompt_chars=min_prompt_chars,
++            max_prompt_chars=max_prompt_chars,
++            max_response_chars=max_response_chars,
++            category_filter=category_filter,
++        )
++        if rec is None:
++            continue
++
++        fp = _prompt_fingerprint(rec["prompt"]) if (deduplicate or exclude_hashes) else b""
++        if exclude_hashes and fp in exclude_hashes:
++            continue
++        if deduplicate:
++            if fp in source_seen:
++                stats["dedup_dropped"] += 1
++                continue
++            source_seen.add(fp)
++
++        if tokenizer is not None and (max_prompt_tokens > 0 or max_total_tokens > 0):
++            try:
++                prompt_ids = tokenizer.apply_chat_template(
++                    rec["prompt"],
++                    tokenize=True,
++                    add_generation_prompt=True,
++                )
++                if max_prompt_tokens > 0 and len(prompt_ids) > max_prompt_tokens:
++                    stats["token_dropped"] += 1
++                    continue
++                if max_total_tokens > 0 and "response" in rec:
++                    full_ids = tokenizer.apply_chat_template(
++                        [*rec["prompt"], {"role": "assistant", "content": rec["response"]}],
++                        tokenize=True,
++                        add_generation_prompt=False,
++                    )
++                    if len(full_ids) > max_total_tokens:
++                        stats["token_dropped"] += 1
++                        continue
++            except Exception:
++                stats["token_dropped"] += 1
++                continue
++
++        stats["valid_rows"] += 1
++        seen_valid = stats["valid_rows"]
++        if quota <= 0:
++            reservoir.append(rec)
++        elif len(reservoir) < quota:
++            reservoir.append(rec)
++        else:
++            slot = rng.randrange(seen_valid)
++            if slot < quota:
++                reservoir[slot] = rec
++
++    stats["sampled_rows"] = len(reservoir)
++    sampled_hashes = {_prompt_fingerprint(r["prompt"]) for r in reservoir} if deduplicate else set()
++    return reservoir, stats, sampled_hashes
++
++
++def _assign_sample_ids(records: list[dict[str, Any]], prefix: str) -> list[dict[str, Any]]:
++    formatted: list[dict[str, Any]] = []
++    for idx, rec in enumerate(records):
++        out = {
++            "sample_id": f"{prefix}-{rec['source']}-{idx:07d}",
++            "prompt": rec["prompt"],
++        }
++        if "response" in rec:
++            out["response"] = rec["response"]
++        meta: dict[str, Any] = {"source": rec["source"]}
++        if "category" in rec:
++            meta["category"] = rec["category"]
++        out["extra_info"] = meta
++        formatted.append(out)
++    return formatted
++
++
++def _write_records(records: Sequence[dict[str, Any]], path: Path, output_format: str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    if output_format == "jsonl":
++        with path.open("w", encoding="utf-8") as fh:
++            for rec in records:
++                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
++        return
++
++    try:
++        import pyarrow as pa
++        import pyarrow.parquet as pq
++    except ImportError as exc:
++        raise RuntimeError(
++            "Writing Parquet requires pyarrow (`pip install pyarrow`)."
++        ) from exc
++
++    table = pa.Table.from_pylist(list(records))
++    pq.write_table(table, path)
++
++
++def build_arg_parser() -> argparse.ArgumentParser:
++    parser = argparse.ArgumentParser(
++        description=(
++            "Proportional offline reservoir sampler for DFlare paper HuggingFace datasets. "
++            "Pass just the total sample count (e.g. `100000`) to sample each dataset by preset ratio."
++        )
++    )
++    parser.add_argument(
++        "num_samples_pos",
++        nargs="?",
++        type=int,
++        default=None,
++        help="Total number of samples to draw (positional shorthand for --num-samples).",
++    )
++    parser.add_argument(
++        "-n",
++        "--num-samples",
++        "--total-samples",
++        dest="num_samples",
++        type=int,
++        default=0,
++        help="Total number of samples to draw across all datasets by ratio.",
++    )
++    parser.add_argument(
++        "--preset",
++        choices=sorted(PRESET_MIXTURES.keys()),
++        default="dflare_2.4m",
++        help=(
++            "Paper dataset ratio preset used when --source is omitted or omits ratios "
++            "(default: dflare_2.4m = Nemotron-v2 45%% + Step-3.5-Flash-SFT 45%% + CodeAlpaca 10%%)."
++        ),
++    )
++    parser.add_argument(
++        "--data-root",
++        default=DEFAULT_DATA_ROOT,
++        help=(
++            "Root directory containing downloaded HuggingFace datasets for --preset "
++            f"(default: DFLARE_HF_DATA_ROOT or {DEFAULT_DATA_ROOT!r})."
++        ),
++    )
++    parser.add_argument(
++        "--source",
++        action="append",
++        default=None,
++        help=(
++            "Optional custom source '[name=]path[@ratio|:count]'. May be passed multiple times. "
++            "If omitted, sources and ratios are resolved automatically from --preset + --data-root."
++        ),
++    )
++    parser.add_argument(
++        "--ratios",
++        default=None,
++        help=(
++            "Optional comma-separated ratios aligned with sources (e.g., '0.45,0.45,0.10'). "
++            "Overrides preset ratios."
++        ),
++    )
++    parser.add_argument(
++        "--no-redistribute-shortfall",
++        action="store_true",
++        help=(
++            "Disable automatic redistribution when a small dataset (e.g. CodeAlpaca-20K) "
++            "has fewer valid rows than its proportional quota."
++        ),
++    )
++    parser.add_argument(
++        "-o",
++        "--output",
++        default=None,
++        help=(
++            "Output file path (default: ./dflare_sampled_<N>_<mode>.jsonl). "
++            "JSONL is recommended because verl-SpeCo supports PRODUCER_SHUFFLE=true on JSONL."
++        ),
++    )
++    parser.add_argument(
++        "--output-format",
++        choices=("jsonl", "parquet"),
++        default=None,
++        help="Output format (default: inferred from --output suffix, else jsonl).",
++    )
++    parser.add_argument(
++        "--val-output",
++        default=None,
++        help="Optional validation split output file path.",
++    )
++    parser.add_argument(
++        "--val-samples",
++        type=int,
++        default=0,
++        help="Number of samples held out into --val-output after global shuffle.",
++    )
++    parser.add_argument(
++        "--mode",
++        choices=("prompt_only", "keep_response"),
++        default="prompt_only",
++        help=(
++            "'prompt_only' (default, paper Stage 1a): strips trailing assistant turn so Qwen3-4B "
++            "regenerates responses at T=0.6. 'keep_response': keeps original assistant responses."
++        ),
++    )
++    parser.add_argument(
++        "--split-filter",
++        default=None,
++        help="Optional substring filter on filenames/splits inside source dirs (e.g., 'train').",
++    )
++    parser.add_argument(
++        "--categories",
++        default=None,
++        help="Optional comma-separated whitelist on row['category'|'domain'|'subset'].",
++    )
++    parser.add_argument(
++        "--first-turn-only",
++        action="store_true",
++        help="Keep only the first user turn (plus optional system prompt and first assistant reply).",
++    )
++    parser.add_argument(
++        "--min-prompt-chars",
++        type=int,
++        default=1,
++        help="Minimum total prompt character length (default: 1).",
++    )
++    parser.add_argument(
++        "--max-prompt-chars",
++        type=int,
++        default=0,
++        help="Optional maximum prompt character length (0 disables).",
++    )
++    parser.add_argument(
++        "--max-response-chars",
++        type=int,
++        default=0,
++        help="Optional maximum response character length in keep_response mode (0 disables).",
++    )
++    parser.add_argument(
++        "--tokenizer-path",
++        default=None,
++        help="Optional local HuggingFace tokenizer path (e.g., /models/Qwen3-4B) for token-length filtering.",
++    )
++    parser.add_argument(
++        "--max-prompt-tokens",
++        type=int,
++        default=0,
++        help="Drop samples whose rendered prompt exceeds this token count (requires --tokenizer-path).",
++    )
++    parser.add_argument(
++        "--max-total-tokens",
++        type=int,
++        default=0,
++        help="Drop keep_response samples whose full sequence exceeds this token count (requires --tokenizer-path).",
++    )
++    parser.add_argument(
++        "--deduplicate",
++        action="store_true",
++        help="Deduplicate samples by normalized prompt content hash.",
++    )
++    parser.add_argument(
++        "--seed",
++        type=int,
++        default=42,
++        help="Deterministic random seed for reservoir sampling and final shuffle (default: 42).",
++    )
++    parser.add_argument(
++        "--no-shuffle",
++        action="store_true",
++        help="Do not globally shuffle combined samples before writing.",
++    )
++    parser.add_argument(
++        "--id-prefix",
++        default="dflare",
++        help="Prefix for generated sample_id values (default: dflare).",
++    )
++    parser.add_argument(
++        "--summary-path",
++        default=None,
++        help="Optional JSON path to save sampling statistics.",
++    )
++    return parser
++
++
++def _resolve_weights_and_quotas(
++    specs: list[SourceSpec],
++    *,
++    total_samples: int,
++    preset: str,
++    ratios_arg: str | None,
++) -> tuple[list[int], list[float]]:
++    preset_ratio_map = {name: ratio for name, _, ratio in PRESET_MIXTURES[preset]}
++
++    explicit_ratios: list[float] | None = None
++    if ratios_arg:
++        explicit_ratios = [float(x.strip()) for x in ratios_arg.split(",") if x.strip()]
++        if len(explicit_ratios) != len(specs):
++            raise ValueError(
++                f"--ratios count ({len(explicit_ratios)}) must match source count ({len(specs)})"
++            )
++        if any(r <= 0 for r in explicit_ratios):
++            raise ValueError(f"All --ratios values must be positive, got {explicit_ratios}")
++
++    weights: list[float] = []
++    for idx, spec in enumerate(specs):
++        if explicit_ratios is not None:
++            weights.append(explicit_ratios[idx])
++        elif spec.ratio is not None:
++            weights.append(spec.ratio)
++        elif spec.name in preset_ratio_map:
++            weights.append(preset_ratio_map[spec.name])
++        else:
++            weights.append(1.0)
++
++    explicit_count_sum = sum(s.count for s in specs if s.count > 0)
++    unbounded_indices = [i for i, s in enumerate(specs) if s.count == 0]
++    quotas = [s.count for s in specs]
++
++    if total_samples > 0 and unbounded_indices:
++        remaining = total_samples - explicit_count_sum
++        if remaining <= 0:
++            raise ValueError(
++                f"Sum of explicit source counts ({explicit_count_sum}) already meets/exceeds "
++                f"num_samples={total_samples}"
++            )
++        sub_weights = [weights[i] for i in unbounded_indices]
++        allocated = _allocate_proportional_quotas(remaining, sub_weights)
++        for idx, q in zip(unbounded_indices, allocated):
++            quotas[idx] = q
++
++    return quotas, weights
++
++
++def main(argv: Sequence[str] | None = None) -> int:
++    logging.basicConfig(
++        level=logging.INFO,
++        format="%(asctime)s [%(levelname)s] %(message)s",
++    )
++    args = build_arg_parser().parse_args(argv)
++
++    total_samples = args.num_samples or (args.num_samples_pos or 0)
++    if args.num_samples and args.num_samples_pos and args.num_samples != args.num_samples_pos:
++        raise ValueError(
++            f"Conflicting positional num_samples ({args.num_samples_pos}) and "
++            f"--num-samples ({args.num_samples})"
++        )
++
++    if args.source:
++        specs = [_parse_source_spec(raw, idx) for idx, raw in enumerate(args.source)]
++    else:
++        if total_samples <= 0:
++            raise ValueError(
++                "Please specify the number of samples (e.g. `100000` or `-n 100000`) "
++                "when using --preset without explicit ':count' sources."
++            )
++        specs = _resolve_preset_sources(args.preset, args.data_root)
++
++    if args.val_samples > 0 and not args.val_output:
++        raise ValueError("--val-samples > 0 requires --val-output")
++
++    output_str = args.output or f"dflare_sampled_{total_samples or 'all'}_{args.mode}.jsonl"
++    output_path = Path(output_str)
++    output_format = args.output_format or (
++        "parquet" if output_path.suffix.lower() in {".parquet", ".pq"} else "jsonl"
++    )
++
++    category_filter = (
++        {c.strip().lower() for c in args.categories.split(",") if c.strip()}
++        if args.categories
++        else None
++    )
++
++    tokenizer = None
++    if args.tokenizer_path:
++        from transformers import AutoTokenizer
++
++        logger.info("Loading local tokenizer from %s", args.tokenizer_path)
++        tokenizer = AutoTokenizer.from_pretrained(
++            args.tokenizer_path, trust_remote_code=False, local_files_only=True
++        )
++    elif args.max_prompt_tokens > 0 or args.max_total_tokens > 0:
++        raise ValueError("--max-prompt-tokens / --max-total-tokens require --tokenizer-path")
++
++    quotas, weights = _resolve_weights_and_quotas(
++        specs,
++        total_samples=total_samples,
++        preset=args.preset,
++        ratios_arg=args.ratios,
++    )
++    weight_total = sum(weights)
++    logger.info(
++        "Sampling plan (total=%s, preset=%s): %s",
++        total_samples if total_samples > 0 else "all",
++        args.preset,
++        ", ".join(
++            f"{s.name}={q} ({100.0 * w / weight_total:.1f}%)"
++            for s, q, w in zip(specs, quotas, weights)
++        ),
++    )
++
++    rng = random.Random(args.seed)
++    global_sampled_hashes: set[bytes] = set()
++    sampled_by_idx: dict[int, list[dict[str, Any]]] = {}
++    stats_by_idx: dict[int, dict[str, int]] = {}
++
++    for idx, (spec, quota) in enumerate(zip(specs, quotas)):
++        sampled, stats, sampled_hashes = _reservoir_sample_source(
++            spec,
++            quota=quota,
++            rng=rng,
++            split_filter=args.split_filter,
++            mode=args.mode,
++            first_turn_only=args.first_turn_only,
++            min_prompt_chars=args.min_prompt_chars,
++            max_prompt_chars=args.max_prompt_chars,
++            max_response_chars=args.max_response_chars,
++            category_filter=category_filter,
++            deduplicate=args.deduplicate,
++            exclude_hashes=global_sampled_hashes if args.deduplicate else None,
++            tokenizer=tokenizer,
++            max_prompt_tokens=args.max_prompt_tokens,
++            max_total_tokens=args.max_total_tokens,
++        )
++        sampled_by_idx[idx] = sampled
++        stats_by_idx[idx] = {**stats, "initial_quota": quota}
++        if args.deduplicate:
++            global_sampled_hashes.update(sampled_hashes)
++
++    # Redistribute any shortfall from smaller datasets (e.g., CodeAlpaca-20K) proportionally
++    # across non-exhausted sources so total output matches exact requested sample count.
++    if total_samples > 0 and not args.no_redistribute_shortfall:
++        while True:
++            current_total = sum(len(v) for v in sampled_by_idx.values())
++            shortfall = total_samples - current_total
++            if shortfall <= 0:
++                break
++            refill_indices = [
++                i
++                for i, spec in enumerate(specs)
++                if spec.count == 0
++                and stats_by_idx[i]["valid_rows"] > len(sampled_by_idx[i])
++            ]
++            if not refill_indices:
++                logger.warning(
++                    "All sources exhausted at %d total valid samples (< requested %d).",
++                    current_total,
++                    total_samples,
++                )
++                break
++            extra_alloc = _allocate_proportional_quotas(
++                shortfall, [weights[i] for i in refill_indices]
++            )
++            progressed = False
++            for i, extra in zip(refill_indices, extra_alloc):
++                if extra <= 0:
++                    continue
++                target_q = min(len(sampled_by_idx[i]) + extra, stats_by_idx[i]["valid_rows"])
++                if target_q <= len(sampled_by_idx[i]):
++                    continue
++                spec = specs[i]
++                logger.info(
++                    "[%s] Redistributing shortfall: resampling %d -> %d (available=%d)",
++                    spec.name,
++                    len(sampled_by_idx[i]),
++                    target_q,
++                    stats_by_idx[i]["valid_rows"],
++                )
++                other_hashes = (
++                    {
++                        _prompt_fingerprint(r["prompt"])
++                        for j, recs in sampled_by_idx.items()
++                        if j != i
++                        for r in recs
++                    }
++                    if args.deduplicate
++                    else None
++                )
++                sampled, stats, _ = _reservoir_sample_source(
++                    spec,
++                    quota=target_q,
++                    rng=random.Random(args.seed + 1009 + i),
++                    split_filter=args.split_filter,
++                    mode=args.mode,
++                    first_turn_only=args.first_turn_only,
++                    min_prompt_chars=args.min_prompt_chars,
++                    max_prompt_chars=args.max_prompt_chars,
++                    max_response_chars=args.max_response_chars,
++                    category_filter=category_filter,
++                    deduplicate=args.deduplicate,
++                    exclude_hashes=other_hashes,
++                    tokenizer=tokenizer,
++                    max_prompt_tokens=args.max_prompt_tokens,
++                    max_total_tokens=args.max_total_tokens,
++                )
++                if len(sampled) > len(sampled_by_idx[i]):
++                    progressed = True
++                sampled_by_idx[i] = sampled
++                stats_by_idx[i] = {
++                    **stats,
++                    "initial_quota": stats_by_idx[i]["initial_quota"],
++                    "final_quota": target_q,
++                }
++            if not progressed:
++                break
++
++    combined: list[dict[str, Any]] = []
++    per_source_stats: dict[str, dict[str, Any]] = {}
++    final_total = sum(len(sampled_by_idx[i]) for i in range(len(specs)))
++    for idx, spec in enumerate(specs):
++        recs = sampled_by_idx[idx]
++        st = stats_by_idx[idx]
++        actual_pct = (100.0 * len(recs) / final_total) if final_total > 0 else 0.0
++        per_source_stats[spec.name] = {
++            **st,
++            "target_ratio": round(weights[idx] / weight_total, 4),
++            "actual_ratio": round(actual_pct / 100.0, 4),
++        }
++        logger.info(
++            "[%s] raw=%d valid=%d sampled=%d (%.1f%%)",
++            spec.name,
++            st["raw_rows"],
++            st["valid_rows"],
++            len(recs),
++            actual_pct,
++        )
++        combined.extend(recs)
++
++    if not combined:
++        raise RuntimeError("No valid records were sampled from any source.")
++
++    if not args.no_shuffle:
++        rng.shuffle(combined)
++
++    if total_samples > 0 and len(combined) > total_samples:
++        combined = combined[:total_samples]
++
++    if args.val_samples > 0:
++        if args.val_samples >= len(combined):
++            raise ValueError(
++                f"--val-samples={args.val_samples} must be < total sampled records ({len(combined)})"
++            )
++        val_raw = combined[: args.val_samples]
++        train_raw = combined[args.val_samples :]
++    else:
++        val_raw = []
++        train_raw = combined
++
++    train_records = _assign_sample_ids(train_raw, prefix=args.id_prefix)
++    _write_records(train_records, output_path, output_format)
++    logger.info("Wrote %d training records to %s (%s)", len(train_records), output_path, output_format)
++
++    val_path_str = None
++    if val_raw and args.val_output:
++        val_path = Path(args.val_output)
++        val_fmt = args.output_format or (
++            "parquet" if val_path.suffix.lower() in {".parquet", ".pq"} else "jsonl"
++        )
++        val_records = _assign_sample_ids(val_raw, prefix=f"{args.id_prefix}-val")
++        _write_records(val_records, val_path, val_fmt)
++        val_path_str = str(val_path)
++        logger.info("Wrote %d validation records to %s (%s)", len(val_records), val_path, val_fmt)
++
++    summary = {
++        "preset": args.preset,
++        "mode": args.mode,
++        "seed": args.seed,
++        "requested_samples": total_samples,
++        "output": str(output_path),
++        "output_format": output_format,
++        "train_samples": len(train_records),
++        "val_output": val_path_str,
++        "val_samples": len(val_raw),
++        "per_source": per_source_stats,
++    }
++    if args.summary_path:
++        summary_path = Path(args.summary_path)
++        summary_path.parent.mkdir(parents=True, exist_ok=True)
++        summary_path.write_text(json.dumps(summary, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
++        logger.info("Wrote sampling summary to %s", summary_path)
++
++    print(json.dumps(summary, indent=2, ensure_ascii=False))
++    return 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())
+diff --git a/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh b/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh
+new file mode 100755
+index 0000000..6af7a60
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh
+@@ -0,0 +1,234 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -euo pipefail
++
++# Ascend 910B 4-card Stage 1 offline data preparation for Qwen3-4B DFlare two-stage
++# training (36 target layers, hidden_size=2560, 9 uniformly spaced aux layers).
++#
++# Matches AngelSlim/Qwen3-4b-dflare & DFlare paper (Sec. 4 / Appendix A.1):
++#   1) STAGE=responses (Stage 1a):
++#      Launches 4x TP=1 vLLM-Ascend Qwen3-4B servers across cards 0..3 and regenerates
++#      on-policy target responses at temperature=0.6 on the sampled prompts.
++#   2) STAGE=hidden (Stage 1b):
++#      Launches 4x TP=1 vLLM-Ascend Qwen3-4B servers with method=extract_hidden_states
++#      capturing vLLM 1-based layer outputs [2,6,10,14,18,22,26,30,34] (0-based decoder
++#      target_layer_ids [1,5,9,13,17,21,25,29,33]), and saves a standalone_raw_hidden
++#      directory consumed by Stage 2 (DATA_SOURCE=saved_hidden).
++#
++# Usage:
++#   MODEL_PATH=/models/Qwen3-4B \
++#   PROMPT_INPUT=/data/dflare_sampled_100000_prompt_only.jsonl \
++#   RESPONSE_OUTPUT=/data/qwen3_4b_dflare_100k_responses.jsonl \
++#   HIDDEN_OUTPUT_DIR=/data/qwen3_4b_dflare_100k_raw_hidden \
++#   STAGE=all \
++#   bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++# ARM host memory hygiene for 9-layer hidden-state extraction on Ascend 910B.
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++# ---------- Paths & stage selector ----------
++STAGE=${STAGE:-all} # responses | hidden | all
++PYTHON_BIN=${PYTHON_BIN:-python3}
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++PROMPT_INPUT=${PROMPT_INPUT:-/path/to/dflare_sampled_prompts.jsonl}
++RESPONSE_OUTPUT=${RESPONSE_OUTPUT:-/path/to/qwen3_4b_dflare_responses.jsonl}
++HIDDEN_OUTPUT_DIR=${HIDDEN_OUTPUT_DIR:-/path/to/qwen3_4b_dflare_raw_hidden_dir}
++HIDDEN_STATES_TMP_DIR=${HIDDEN_STATES_TMP_DIR:-/tmp/speco-qwen3-4b-dflare-vllm-hidden-states-4card}
++
++# ---------- Ascend 910B 4-card vLLM-Ascend service pool ----------
++# Qwen3-4B bf16 (~8 GB weights) runs comfortably at TP=1 on 64 GB 910B -> 4 parallel replicas.
++DEVICE_ENV=${DEVICE_ENV:-ASCEND_RT_VISIBLE_DEVICES}
++VLLM_DEVICES=${VLLM_DEVICES:-0,1,2,3}
++VLLM_TP=${VLLM_TP:-1}
++VLLM_HOST=${VLLM_HOST:-127.0.0.1}
++VLLM_BASE_PORT=${VLLM_BASE_PORT:-8000}
++VLLM_GPU_MEMORY_UTILIZATION=${VLLM_GPU_MEMORY_UTILIZATION:-0.85}
++VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-256}
++VLLM_READY_TIMEOUT_SECONDS=${VLLM_READY_TIMEOUT_SECONDS:-300}
++VLLM_LOG_DIR=${VLLM_LOG_DIR:-/tmp/speco-qwen3-4b-dflare-stage1-vllm-logs-4card}
++
++# Qwen3-4B (36 layers) DFlare 9-layer capture contract (matches AngelSlim/Qwen3-4b-dflare):
++#   vLLM 1-based aux output IDs [2,6,10,14,18,22,26,30,34]
++#   -> 0-based decoder target_layer_ids [1,5,9,13,17,21,25,29,33].
++# Pure CE DFlare (paper default, dflare_lk_loss_alpha=0) does not need final layer 36.
++VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34]'}
++INCLUDE_FINAL_HIDDEN=${INCLUDE_FINAL_HIDDEN:-false}
++if [[ "${INCLUDE_FINAL_HIDDEN}" == "true" ]]; then
++    VLLM_HIDDEN_STATE_LAYER_IDS=${VLLM_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34,36]'}
++else
++    VLLM_HIDDEN_STATE_LAYER_IDS=${VLLM_HIDDEN_STATE_LAYER_IDS:-"${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}"}
++fi
++
++# ---------- Paper generation & sequence settings ----------
++TEMPERATURE=${TEMPERATURE:-0.6}
++TOP_P=${TOP_P:-0.95}
++SEED=${SEED:-42}
++PRODUCER_MAX_SEQUENCE_LENGTH=${PRODUCER_MAX_SEQUENCE_LENGTH:-3072}
++PRODUCER_GENERATION_MAX_TOKENS=${PRODUCER_GENERATION_MAX_TOKENS:-2560}
++MAX_SAMPLES=${MAX_SAMPLES:-0} # 0 = all rows in input
++RESUME=${RESUME:-true}
++ON_ERROR=${ON_ERROR:-skip}
++
++# Concurrency across 4x Qwen3-4B TP=1 endpoints (hidden_size=2560).
++RESP_MAX_INFLIGHT=${RESP_MAX_INFLIGHT:-128}
++RESP_PER_ENDPOINT_CONCURRENCY=${RESP_PER_ENDPOINT_CONCURRENCY:-32}
++HIDDEN_MAX_INFLIGHT=${HIDDEN_MAX_INFLIGHT:-32}
++HIDDEN_PER_ENDPOINT_CONCURRENCY=${HIDDEN_PER_ENDPOINT_CONCURRENCY:-8}
++HIDDEN_FILE_CONCURRENCY=${HIDDEN_FILE_CONCURRENCY:-8}
++VALIDATE_HIDDEN_OUTPUTS=${VALIDATE_HIDDEN_OUTPUTS:-false}
++
++PIDS=()
++cleanup() {
++    if (( ${#PIDS[@]} > 0 )); then
++        kill "${PIDS[@]}" 2>/dev/null || true
++        wait "${PIDS[@]}" 2>/dev/null || true
++        PIDS=()
++    fi
++}
++trap cleanup EXIT INT TERM
++
++IFS=',' read -r -a DEVICE_IDS <<< "${VLLM_DEVICES}"
++device_count=${#DEVICE_IDS[@]}
++if (( device_count % VLLM_TP != 0 )); then
++    echo "VLLM_DEVICES count (${device_count}) must be divisible by VLLM_TP (${VLLM_TP})" >&2
++    exit 2
++fi
++service_count=$((device_count / VLLM_TP))
++
++build_endpoints() {
++    local endpoints=()
++    for ((i = 0; i < service_count; i++)); do
++        endpoints+=("http://${VLLM_HOST}:$((VLLM_BASE_PORT + i))/v1")
++    done
++    local joined
++    joined=$(IFS=,; echo "[${endpoints[*]}]")
++    printf '%s' "${joined}"
++}
++
++start_vllm_pool() {
++    local mode=$1 # responses | hidden
++    cleanup
++    mkdir -p "${VLLM_LOG_DIR}"
++    local spec_cfg
++    spec_cfg=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_HIDDEN_STATE_LAYER_IDS}")
++
++    for ((service_index = 0; service_index < service_count; service_index++)); do
++        local first_device=$((service_index * VLLM_TP))
++        local service_devices=${DEVICE_IDS[first_device]}
++        for ((tp_index = 1; tp_index < VLLM_TP; tp_index++)); do
++            service_devices+=",${DEVICE_IDS[first_device + tp_index]}"
++        done
++        local port=$((VLLM_BASE_PORT + service_index))
++        local log_file="${VLLM_LOG_DIR}/vllm_${mode}_svc${service_index}_port${port}.log"
++
++        if [[ "${mode}" == "responses" ]]; then
++            env "${DEVICE_ENV}=${service_devices}" vllm serve "${MODEL_PATH}" \
++                --host "${VLLM_HOST}" \
++                --port "${port}" \
++                --tensor-parallel-size "${VLLM_TP}" \
++                --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
++                --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
++                --max-model-len "${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++                >"${log_file}" 2>&1 &
++        else
++            local svc_hs_dir="${HIDDEN_STATES_TMP_DIR}/service-${service_index}"
++            mkdir -p "${svc_hs_dir}"
++            local kv_cfg
++            kv_cfg=$(printf '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"%s","use_synchronization_lock":true}}' "${svc_hs_dir}")
++            env "${DEVICE_ENV}=${service_devices}" vllm serve "${MODEL_PATH}" \
++                --host "${VLLM_HOST}" \
++                --port "${port}" \
++                --tensor-parallel-size "${VLLM_TP}" \
++                --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
++                --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
++                --max-model-len "${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++                --speculative-config "${spec_cfg}" \
++                --kv-transfer-config "${kv_cfg}" \
++                --no-enable-chunked-prefill \
++                >"${log_file}" 2>&1 &
++        fi
++        PIDS+=("$!")
++    done
++
++    local endpoints
++    endpoints=$(build_endpoints)
++    echo "[Qwen3-4B 4-card Stage 1:${mode}] Started ${service_count} vLLM-Ascend servers (${endpoints}); logs in ${VLLM_LOG_DIR}"
++    "${PYTHON_BIN}" tools/wait_for_vllm_endpoints.py \
++        --endpoints "${endpoints}" \
++        --timeout-seconds "${VLLM_READY_TIMEOUT_SECONDS}"
++}
++
++ENDPOINTS=$(build_endpoints)
++
++if [[ "${STAGE}" == "responses" || "${STAGE}" == "all" ]]; then
++    start_vllm_pool "responses"
++    MODEL_PATH="${MODEL_PATH}" \
++    TASK=responses \
++    INPUT_PATH="${PROMPT_INPUT}" \
++    OUTPUT_PATH="${RESPONSE_OUTPUT}" \
++    RESUME="${RESUME}" \
++    ON_ERROR="${ON_ERROR}" \
++    MAX_SAMPLES="${MAX_SAMPLES}" \
++    SPECO_VLLM_ENDPOINTS="${ENDPOINTS}" \
++    VLLM_MAX_INFLIGHT_REQUESTS="${RESP_MAX_INFLIGHT}" \
++    VLLM_PER_ENDPOINT_CONCURRENCY="${RESP_PER_ENDPOINT_CONCURRENCY}" \
++    PRODUCER_GENERATION_MAX_TOKENS="${PRODUCER_GENERATION_MAX_TOKENS}" \
++    TEMPERATURE="${TEMPERATURE}" \
++    TOP_P="${TOP_P}" \
++    SEED="${SEED}" \
++        bash tools/run_standalone_data_generation.sh
++    cleanup
++fi
++
++if [[ "${STAGE}" == "hidden" || "${STAGE}" == "all" ]]; then
++    start_vllm_pool "hidden"
++    MODEL_PATH="${MODEL_PATH}" \
++    TASK=hidden \
++    INPUT_PATH="${RESPONSE_OUTPUT}" \
++    OUTPUT_PATH="${HIDDEN_OUTPUT_DIR}" \
++    RESUME="${RESUME}" \
++    ON_ERROR="${ON_ERROR}" \
++    MAX_SAMPLES="${MAX_SAMPLES}" \
++    SPECO_VLLM_ENDPOINTS="${ENDPOINTS}" \
++    VLLM_MAX_INFLIGHT_REQUESTS="${HIDDEN_MAX_INFLIGHT}" \
++    VLLM_PER_ENDPOINT_CONCURRENCY="${HIDDEN_PER_ENDPOINT_CONCURRENCY}" \
++    VLLM_AUX_HIDDEN_STATE_LAYER_IDS="${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}" \
++    INCLUDE_FINAL_HIDDEN="${INCLUDE_FINAL_HIDDEN}" \
++    VALIDATE_HIDDEN_OUTPUTS="${VALIDATE_HIDDEN_OUTPUTS}" \
++    HIDDEN_FILE_CONCURRENCY="${HIDDEN_FILE_CONCURRENCY}" \
++    PRODUCER_MAX_SEQUENCE_LENGTH="${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++        bash tools/run_standalone_data_generation.sh
++    cleanup
++fi
++
++echo "[Qwen3-4B 4-card Stage 1] Completed STAGE=${STAGE}."
+diff --git a/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh b/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh
+new file mode 100755
+index 0000000..d77b465
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh
+@@ -0,0 +1,234 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -euo pipefail
++
++# Ascend 910B 8-card Stage 1 offline data preparation for Qwen3-4B DFlare two-stage
++# training (36 target layers, hidden_size=2560, 9 uniformly spaced aux layers).
++#
++# Matches AngelSlim/Qwen3-4b-dflare & DFlare paper (Sec. 4 / Appendix A.1):
++#   1) STAGE=responses (Stage 1a):
++#      Launches 8x TP=1 vLLM-Ascend Qwen3-4B servers across cards 0..7 and regenerates
++#      on-policy target responses at temperature=0.6 on the sampled prompts.
++#   2) STAGE=hidden (Stage 1b):
++#      Launches 8x TP=1 vLLM-Ascend Qwen3-4B servers with method=extract_hidden_states
++#      capturing vLLM 1-based layer outputs [2,6,10,14,18,22,26,30,34] (0-based decoder
++#      target_layer_ids [1,5,9,13,17,21,25,29,33]), and saves a standalone_raw_hidden
++#      directory consumed by Stage 2 (DATA_SOURCE=saved_hidden).
++#
++# Usage:
++#   MODEL_PATH=/models/Qwen3-4B \
++#   PROMPT_INPUT=/data/dflare_sampled_100000_prompt_only.jsonl \
++#   RESPONSE_OUTPUT=/data/qwen3_4b_dflare_100k_responses.jsonl \
++#   HIDDEN_OUTPUT_DIR=/data/qwen3_4b_dflare_100k_raw_hidden \
++#   STAGE=all \
++#   bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++# ARM host memory hygiene for 9-layer hidden-state extraction on Ascend 910B.
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++# ---------- Paths & stage selector ----------
++STAGE=${STAGE:-all} # responses | hidden | all
++PYTHON_BIN=${PYTHON_BIN:-python3}
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++PROMPT_INPUT=${PROMPT_INPUT:-/path/to/dflare_sampled_prompts.jsonl}
++RESPONSE_OUTPUT=${RESPONSE_OUTPUT:-/path/to/qwen3_4b_dflare_responses.jsonl}
++HIDDEN_OUTPUT_DIR=${HIDDEN_OUTPUT_DIR:-/path/to/qwen3_4b_dflare_raw_hidden_dir}
++HIDDEN_STATES_TMP_DIR=${HIDDEN_STATES_TMP_DIR:-/tmp/speco-qwen3-4b-dflare-vllm-hidden-states}
++
++# ---------- Ascend 910B 8-card vLLM-Ascend service pool ----------
++# Qwen3-4B bf16 (~8 GB weights) runs comfortably at TP=1 on 64 GB 910B -> 8 parallel replicas.
++DEVICE_ENV=${DEVICE_ENV:-ASCEND_RT_VISIBLE_DEVICES}
++VLLM_DEVICES=${VLLM_DEVICES:-0,1,2,3,4,5,6,7}
++VLLM_TP=${VLLM_TP:-1}
++VLLM_HOST=${VLLM_HOST:-127.0.0.1}
++VLLM_BASE_PORT=${VLLM_BASE_PORT:-8000}
++VLLM_GPU_MEMORY_UTILIZATION=${VLLM_GPU_MEMORY_UTILIZATION:-0.85}
++VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-256}
++VLLM_READY_TIMEOUT_SECONDS=${VLLM_READY_TIMEOUT_SECONDS:-300}
++VLLM_LOG_DIR=${VLLM_LOG_DIR:-/tmp/speco-qwen3-4b-dflare-stage1-vllm-logs}
++
++# Qwen3-4B (36 layers) DFlare 9-layer capture contract (matches AngelSlim/Qwen3-4b-dflare):
++#   vLLM 1-based aux output IDs [2,6,10,14,18,22,26,30,34]
++#   -> 0-based decoder target_layer_ids [1,5,9,13,17,21,25,29,33].
++# Pure CE DFlare (paper default, dflare_lk_loss_alpha=0) does not need final layer 36.
++VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34]'}
++INCLUDE_FINAL_HIDDEN=${INCLUDE_FINAL_HIDDEN:-false}
++if [[ "${INCLUDE_FINAL_HIDDEN}" == "true" ]]; then
++    VLLM_HIDDEN_STATE_LAYER_IDS=${VLLM_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34,36]'}
++else
++    VLLM_HIDDEN_STATE_LAYER_IDS=${VLLM_HIDDEN_STATE_LAYER_IDS:-"${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}"}
++fi
++
++# ---------- Paper generation & sequence settings ----------
++TEMPERATURE=${TEMPERATURE:-0.6}
++TOP_P=${TOP_P:-0.95}
++SEED=${SEED:-42}
++PRODUCER_MAX_SEQUENCE_LENGTH=${PRODUCER_MAX_SEQUENCE_LENGTH:-3072}
++PRODUCER_GENERATION_MAX_TOKENS=${PRODUCER_GENERATION_MAX_TOKENS:-2560}
++MAX_SAMPLES=${MAX_SAMPLES:-0} # 0 = all rows in input
++RESUME=${RESUME:-true}
++ON_ERROR=${ON_ERROR:-skip}
++
++# Higher concurrency across 8x Qwen3-4B TP=1 endpoints (hidden_size=2560).
++RESP_MAX_INFLIGHT=${RESP_MAX_INFLIGHT:-256}
++RESP_PER_ENDPOINT_CONCURRENCY=${RESP_PER_ENDPOINT_CONCURRENCY:-32}
++HIDDEN_MAX_INFLIGHT=${HIDDEN_MAX_INFLIGHT:-64}
++HIDDEN_PER_ENDPOINT_CONCURRENCY=${HIDDEN_PER_ENDPOINT_CONCURRENCY:-8}
++HIDDEN_FILE_CONCURRENCY=${HIDDEN_FILE_CONCURRENCY:-12}
++VALIDATE_HIDDEN_OUTPUTS=${VALIDATE_HIDDEN_OUTPUTS:-false}
++
++PIDS=()
++cleanup() {
++    if (( ${#PIDS[@]} > 0 )); then
++        kill "${PIDS[@]}" 2>/dev/null || true
++        wait "${PIDS[@]}" 2>/dev/null || true
++        PIDS=()
++    fi
++}
++trap cleanup EXIT INT TERM
++
++IFS=',' read -r -a DEVICE_IDS <<< "${VLLM_DEVICES}"
++device_count=${#DEVICE_IDS[@]}
++if (( device_count % VLLM_TP != 0 )); then
++    echo "VLLM_DEVICES count (${device_count}) must be divisible by VLLM_TP (${VLLM_TP})" >&2
++    exit 2
++fi
++service_count=$((device_count / VLLM_TP))
++
++build_endpoints() {
++    local endpoints=()
++    for ((i = 0; i < service_count; i++)); do
++        endpoints+=("http://${VLLM_HOST}:$((VLLM_BASE_PORT + i))/v1")
++    done
++    local joined
++    joined=$(IFS=,; echo "[${endpoints[*]}]")
++    printf '%s' "${joined}"
++}
++
++start_vllm_pool() {
++    local mode=$1 # responses | hidden
++    cleanup
++    mkdir -p "${VLLM_LOG_DIR}"
++    local spec_cfg
++    spec_cfg=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_HIDDEN_STATE_LAYER_IDS}")
++
++    for ((service_index = 0; service_index < service_count; service_index++)); do
++        local first_device=$((service_index * VLLM_TP))
++        local service_devices=${DEVICE_IDS[first_device]}
++        for ((tp_index = 1; tp_index < VLLM_TP; tp_index++)); do
++            service_devices+=",${DEVICE_IDS[first_device + tp_index]}"
++        done
++        local port=$((VLLM_BASE_PORT + service_index))
++        local log_file="${VLLM_LOG_DIR}/vllm_${mode}_svc${service_index}_port${port}.log"
++
++        if [[ "${mode}" == "responses" ]]; then
++            env "${DEVICE_ENV}=${service_devices}" vllm serve "${MODEL_PATH}" \
++                --host "${VLLM_HOST}" \
++                --port "${port}" \
++                --tensor-parallel-size "${VLLM_TP}" \
++                --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
++                --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
++                --max-model-len "${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++                >"${log_file}" 2>&1 &
++        else
++            local svc_hs_dir="${HIDDEN_STATES_TMP_DIR}/service-${service_index}"
++            mkdir -p "${svc_hs_dir}"
++            local kv_cfg
++            kv_cfg=$(printf '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"%s","use_synchronization_lock":true}}' "${svc_hs_dir}")
++            env "${DEVICE_ENV}=${service_devices}" vllm serve "${MODEL_PATH}" \
++                --host "${VLLM_HOST}" \
++                --port "${port}" \
++                --tensor-parallel-size "${VLLM_TP}" \
++                --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
++                --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
++                --max-model-len "${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++                --speculative-config "${spec_cfg}" \
++                --kv-transfer-config "${kv_cfg}" \
++                --no-enable-chunked-prefill \
++                >"${log_file}" 2>&1 &
++        fi
++        PIDS+=("$!")
++    done
++
++    local endpoints
++    endpoints=$(build_endpoints)
++    echo "[Qwen3-4B Stage 1:${mode}] Started ${service_count} vLLM-Ascend servers (${endpoints}); logs in ${VLLM_LOG_DIR}"
++    "${PYTHON_BIN}" tools/wait_for_vllm_endpoints.py \
++        --endpoints "${endpoints}" \
++        --timeout-seconds "${VLLM_READY_TIMEOUT_SECONDS}"
++}
++
++ENDPOINTS=$(build_endpoints)
++
++if [[ "${STAGE}" == "responses" || "${STAGE}" == "all" ]]; then
++    start_vllm_pool "responses"
++    MODEL_PATH="${MODEL_PATH}" \
++    TASK=responses \
++    INPUT_PATH="${PROMPT_INPUT}" \
++    OUTPUT_PATH="${RESPONSE_OUTPUT}" \
++    RESUME="${RESUME}" \
++    ON_ERROR="${ON_ERROR}" \
++    MAX_SAMPLES="${MAX_SAMPLES}" \
++    SPECO_VLLM_ENDPOINTS="${ENDPOINTS}" \
++    VLLM_MAX_INFLIGHT_REQUESTS="${RESP_MAX_INFLIGHT}" \
++    VLLM_PER_ENDPOINT_CONCURRENCY="${RESP_PER_ENDPOINT_CONCURRENCY}" \
++    PRODUCER_GENERATION_MAX_TOKENS="${PRODUCER_GENERATION_MAX_TOKENS}" \
++    TEMPERATURE="${TEMPERATURE}" \
++    TOP_P="${TOP_P}" \
++    SEED="${SEED}" \
++        bash tools/run_standalone_data_generation.sh
++    cleanup
++fi
++
++if [[ "${STAGE}" == "hidden" || "${STAGE}" == "all" ]]; then
++    start_vllm_pool "hidden"
++    MODEL_PATH="${MODEL_PATH}" \
++    TASK=hidden \
++    INPUT_PATH="${RESPONSE_OUTPUT}" \
++    OUTPUT_PATH="${HIDDEN_OUTPUT_DIR}" \
++    RESUME="${RESUME}" \
++    ON_ERROR="${ON_ERROR}" \
++    MAX_SAMPLES="${MAX_SAMPLES}" \
++    SPECO_VLLM_ENDPOINTS="${ENDPOINTS}" \
++    VLLM_MAX_INFLIGHT_REQUESTS="${HIDDEN_MAX_INFLIGHT}" \
++    VLLM_PER_ENDPOINT_CONCURRENCY="${HIDDEN_PER_ENDPOINT_CONCURRENCY}" \
++    VLLM_AUX_HIDDEN_STATE_LAYER_IDS="${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}" \
++    INCLUDE_FINAL_HIDDEN="${INCLUDE_FINAL_HIDDEN}" \
++    VALIDATE_HIDDEN_OUTPUTS="${VALIDATE_HIDDEN_OUTPUTS}" \
++    HIDDEN_FILE_CONCURRENCY="${HIDDEN_FILE_CONCURRENCY}" \
++    PRODUCER_MAX_SEQUENCE_LENGTH="${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++        bash tools/run_standalone_data_generation.sh
++    cleanup
++fi
++
++echo "[Qwen3-4B Stage 1] Completed STAGE=${STAGE}."
+diff --git a/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_4card.sh b/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_4card.sh
+new file mode 100755
+index 0000000..f5fe331
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_4card.sh
+@@ -0,0 +1,239 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -euo pipefail
++
++# Ascend 910B 4-card (4 x 64 GB HBM) Stage 2 / standalone paper-faithful training
++# script for a Qwen3-4B DFlare drafter (7 draft layers over 9 target layers, B=16).
++# Target model is completely frozen offline; all 4 NPUs train ONLY the draft model.
++#
++# Matches AngelSlim/Qwen3-4b-dflare & DFlare paper (Sec. 4 & Appendix A.1) combined
++# with verl-SpeCo DFlare adaptations:
++#   - Target Qwen3-4B: 36 layers, hidden_size=2560, intermediate_size=9728, 32 heads
++#   - 7 draft layers over 9 uniformly spaced target layers:
++#       vLLM 1-based [2,6,10,14,18,22,26,30,34] -> 0-based [1,5,9,13,17,21,25,29,33]
++#   - mask_token_id=151669, block_size=16, max_sequence_length=3072
++#   - Full sequence (no window crop): dflare_max_window=0, preserve_prompt_hidden_states=true,
++#     max_feature_length=0, DFLARE_MAX_PACKED_LEN=3072
++#   - Exact full-vocabulary CE (dflare_loss_mode=full_vocab) with chunked CE
++#     (dflare_ce_chunk_size=1024) + activation checkpointing for 64 GB 910B HBM safety
++#   - Progressive position-weight decay schedule (Appendix A.1):
++#       dflare_gamma_schedule=epoch_step (gamma: 4.5 -> 9.5, +1.0 per epoch over 6 epochs)
++#   - AdamW, lr=6e-4, cosine schedule with 4% warmup over 6 epochs
++#   - Global batch size = TRAIN_NPUS(4) * BATCH_SIZE_PER_GPU:
++#       BATCH_SIZE_PER_GPU=4 -> GBS=16 (safe 4-card 910B default)
++#       BATCH_SIZE_PER_GPU=8 -> GBS=32 (matches paper 800K/ablation GBS)
++#     Note: verl-SpeCo saved_hidden reference training requires gradient_accumulation_steps=1.
++#
++# Prerequisites:
++#   Run Stage 1 first (examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh) to
++#   produce the standalone_raw_hidden directory, then point TRAIN_FILE to that directory.
++
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++# ---------- Paths & 4-card NPU resources ----------
++DATA_SOURCE=${DATA_SOURCE:-saved_hidden} # saved_hidden (Stage 2) | online
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++TRAIN_FILE=${TRAIN_FILE:-/path/to/qwen3_4b_dflare_raw_hidden_dir}
++DRAFTER_PATH=${DRAFTER_PATH:-}
++DRAFT_CKPTS_DIR=${DRAFT_CKPTS_DIR:-/path/to/qwen3_4b_dflare_draft_checkpoints_npu_4card}
++PYTHON_BIN=${PYTHON_BIN:-python3}
++
++DEVICE_ENV=${DEVICE_ENV:-ASCEND_RT_VISIBLE_DEVICES}
++TRAIN_DEVICES=${TRAIN_DEVICES:-0,1,2,3}
++TRAIN_NPUS=${TRAIN_NPUS:-4}
++TRAINING_STRATEGY=${TRAINING_STRATEGY:-ddp} # ddp | fsdp2
++
++SPECO_VLLM_ENDPOINTS=${SPECO_VLLM_ENDPOINTS:-'[http://127.0.0.1:8000/v1]'}
++VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34]'}
++
++# ---------- Paper-faithful Qwen3-4B DFlare architecture & loss ----------
++DFLARE_BLOCK_SIZE=${DFLARE_BLOCK_SIZE:-16}
++DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-256}
++DFLARE_NUM_HIDDEN_LAYERS=${DFLARE_NUM_HIDDEN_LAYERS:-7}
++DFLARE_NUM_TARGET_LAYERS=${DFLARE_NUM_TARGET_LAYERS:-9}
++DFLARE_MASK_TOKEN_ID=${DFLARE_MASK_TOKEN_ID:-151669} # matches AngelSlim/Qwen3-4b-dflare
++DFLARE_FUSION_INIT_MODE=${DFLARE_FUSION_INIT_MODE:-distance_prior}
++DFLARE_FUSION_INIT_ALPHA=${DFLARE_FUSION_INIT_ALPHA:-2.0}
++DFLARE_USE_HETEROGENEOUS_KV=${DFLARE_USE_HETEROGENEOUS_KV:-true}
++DFLARE_USE_FUSION_SOFTMAX=${DFLARE_USE_FUSION_SOFTMAX:-true}
++
++# Full-sequence & exact full-vocab CE with 910B 64 GB HBM guards.
++DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0} # 0 disables trainer-side sequence cropping
++DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-full_vocab}
++DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++DFLARE_ACTIVATION_CHECKPOINTING=${DFLARE_ACTIVATION_CHECKPOINTING:-true}
++DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
++DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++# Bound packed sequence length to 3072 (exact multiple of block_size=16 and paper max_seq_len)
++# for a strict Ascend 910B 64 GB HBM ceiling. Set DFLARE_MAX_PACKED_LEN=0 (or >= BS*3072) to
++# disable skipping overflow samples when BATCH_SIZE_PER_GPU > 1.
++DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-3072}
++
++# Progressive position-weight decay (paper Appendix A.1: gamma0=4.5, +1.0/epoch -> 9.5).
++DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-epoch_step} # epoch_step | linear | fixed
++DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
++DFLARE_GAMMA_START=${DFLARE_GAMMA_START:-4.5}
++DFLARE_GAMMA_MAX=${DFLARE_GAMMA_MAX:-9.5}
++DFLARE_GAMMA_EPOCH_INCREMENT=${DFLARE_GAMMA_EPOCH_INCREMENT:-1.0}
++
++# ---------- Paper training schedule (auto-derived from dataset size & 6 epochs) ----------
++PRODUCER_MAX_SEQUENCE_LENGTH=${PRODUCER_MAX_SEQUENCE_LENGTH:-3072}
++PRODUCER_MAX_FEATURE_LENGTH=${PRODUCER_MAX_FEATURE_LENGTH:-0}
++PRODUCER_GENERATION_MAX_TOKENS=${PRODUCER_GENERATION_MAX_TOKENS:-2560}
++BATCH_SIZE_PER_GPU=${BATCH_SIZE_PER_GPU:-4} # 4 -> GBS=16; 8 -> GBS=32 (paper 800K/ablation)
++EPOCHS=${EPOCHS:-6}
++LEARNING_RATE=${LEARNING_RATE:-6e-4}
++LR_SCHEDULER_TYPE=${LR_SCHEDULER_TYPE:-global_cosine}
++WARMUP_RATIO=${WARMUP_RATIO:-0.04}
++MIN_LR_RATIO=${MIN_LR_RATIO:-0.0}
++
++if [[ -z "${NUM_SAMPLES:-}" ]]; then
++    if [[ "${DATA_SOURCE}" == "saved_hidden" && -f "${TRAIN_FILE}/manifest.jsonl" ]]; then
++        NUM_SAMPLES=$(wc -l < "${TRAIN_FILE}/manifest.jsonl" | tr -d '[:space:]')
++    elif [[ -f "${TRAIN_FILE}" && "${TRAIN_FILE,,}" == *.jsonl ]]; then
++        NUM_SAMPLES=$(wc -l < "${TRAIN_FILE}" | tr -d '[:space:]')
++    else
++        NUM_SAMPLES=100000
++    fi
++fi
++
++GLOBAL_BATCH_SIZE=$((TRAIN_NPUS * BATCH_SIZE_PER_GPU))
++STEPS_PER_EPOCH=${STEPS_PER_EPOCH:-$((NUM_SAMPLES / GLOBAL_BATCH_SIZE))}
++if (( STEPS_PER_EPOCH < 1 )); then
++    STEPS_PER_EPOCH=1
++fi
++MAX_STEPS=${MAX_STEPS:-$((STEPS_PER_EPOCH * EPOCHS))}
++LR_DECAY_STEPS=${LR_DECAY_STEPS:-${MAX_STEPS}}
++if [[ -z "${LR_WARMUP_STEPS:-}" ]]; then
++    LR_WARMUP_STEPS=$("${PYTHON_BIN}" -c "m=int(${MAX_STEPS}); r=float(${WARMUP_RATIO}); print(min(max(int(round(m*r)), 1), max(m-1, 0)))")
++fi
++SAVE_INTERVAL_STEPS=${SAVE_INTERVAL_STEPS:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_STEPS_PER_EPOCH=${DFLARE_GAMMA_STEPS_PER_EPOCH:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_TOTAL_STEPS=${DFLARE_GAMMA_TOTAL_STEPS:-${MAX_STEPS}}
++
++SCHEDULER_MAX_PENDING=${PRODUCER_MAX_PENDING_SAMPLES:-512}
++CONSUMER_BATCH_WORKERS=${CONSUMER_BATCH_WORKERS:-4}
++CONSUMER_PREFETCH_BATCHES=${CONSUMER_PREFETCH_BATCHES:-4}
++if [[ -z "${PRODUCER_SHUFFLE:-}" ]]; then
++    case "${TRAIN_FILE,,}" in
++        *.parquet|*.pq) PRODUCER_SHUFFLE=false ;;
++        *) PRODUCER_SHUFFLE=true ;;
++    esac
++fi
++
++echo "[Qwen3-4B DFlare Stage 2 NPU 4-card] samples=${NUM_SAMPLES} gbs=${GLOBAL_BATCH_SIZE} " \
++     "epochs=${EPOCHS} steps_per_epoch=${STEPS_PER_EPOCH} max_steps=${MAX_STEPS} " \
++     "warmup=${LR_WARMUP_STEPS} gamma_schedule=${DFLARE_GAMMA_SCHEDULE}"
++
++export "${DEVICE_ENV}=${TRAIN_DEVICES}" SPECO_VLLM_ENDPOINTS
++source_overrides=()
++if [[ "${DATA_SOURCE}" == "online" ]]; then
++    "${PYTHON_BIN}" tools/wait_for_vllm_endpoints.py \
++        --endpoints "${SPECO_VLLM_ENDPOINTS}" \
++        --timeout-seconds "${VLLM_READY_TIMEOUT_SECONDS:-120}"
++    source_overrides+=(
++        "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}"
++    )
++fi
++
++PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher \
++    speco.draft_training.runtime_backend=ray \
++    speco.draft_training.standalone=True \
++    speco.draft_training.nnodes=1 \
++    "speco.draft_training.num_gpus_per_node=${TRAIN_NPUS}" \
++    "speco.draft_training.data_source=${DATA_SOURCE}" \
++    "speco.draft_training.scheduler.low_watermark_samples=${SCHEDULER_LOW_WATERMARK_SAMPLES:-$((SCHEDULER_MAX_PENDING / 2))}" \
++    "speco.draft_training.scheduler.high_watermark_samples=${SCHEDULER_HIGH_WATERMARK_SAMPLES:-${SCHEDULER_MAX_PENDING}}" \
++    "data.train_files=${TRAIN_FILE}" \
++    "actor_rollout_ref.model.path=${MODEL_PATH}" \
++    actor_rollout_ref.actor.strategy=fsdp2 \
++    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
++    actor_rollout_ref.rollout.drafter.enable=True \
++    actor_rollout_ref.rollout.drafter.enable_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLARE \
++    "actor_rollout_ref.rollout.drafter.model_path=${DRAFTER_PATH}" \
++    "actor_rollout_ref.rollout.drafter.checkpoint_path=${DRAFT_CKPTS_DIR}" \
++    actor_rollout_ref.rollout.drafter.training.mode=offline \
++    "actor_rollout_ref.rollout.drafter.training.strategy=${TRAINING_STRATEGY}" \
++    actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=1 \
++    actor_rollout_ref.rollout.drafter.training.use_logits=False \
++    actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states=true \
++    "actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE}" \
++    "actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=${CONSUMER_BATCH_WORKERS}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_batches=${CONSUMER_PREFETCH_BATCHES}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_block_size=${DFLARE_BLOCK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=${DFLARE_NUM_HIDDEN_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=${DFLARE_NUM_TARGET_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_mask_token_id=${DFLARE_MASK_TOKEN_ID}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_mode=${DFLARE_FUSION_INIT_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_alpha=${DFLARE_FUSION_INIT_ALPHA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_heterogeneous_kv=${DFLARE_USE_HETEROGENEOUS_KV}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_fusion_softmax=${DFLARE_USE_FUSION_SOFTMAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=${DFLARE_GAMMA_SCHEDULE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=${DFLARE_LOSS_DECAY_GAMMA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_start=${DFLARE_GAMMA_START}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_max=${DFLARE_GAMMA_MAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_steps_per_epoch=${DFLARE_GAMMA_STEPS_PER_EPOCH}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_epoch_increment=${DFLARE_GAMMA_EPOCH_INCREMENT}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_total_steps=${DFLARE_GAMMA_TOTAL_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=${DFLARE_LOSS_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=${DFLARE_ACTIVATION_CHECKPOINTING}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=${DFLARE_NPU_FUSION_ATTENTION}" \
++    "actor_rollout_ref.rollout.drafter.training.max_steps=${MAX_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${BATCH_SIZE_PER_GPU}" \
++    actor_rollout_ref.rollout.drafter.training.optimizer=adamw \
++    "actor_rollout_ref.rollout.drafter.training.lr=${LEARNING_RATE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_warmup_steps=${LR_WARMUP_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_scheduler_type=${LR_SCHEDULER_TYPE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_decay_steps=${LR_DECAY_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.min_lr_ratio=${MIN_LR_RATIO}" \
++    "actor_rollout_ref.rollout.drafter.training.save_interval_steps=${SAVE_INTERVAL_STEPS}" \
++    actor_rollout_ref.rollout.drafter.training.save_final_checkpoint=true \
++    "speco.standalone_tq_producer.max_pending_samples=${SCHEDULER_MAX_PENDING}" \
++    "speco.standalone_tq_producer.max_inflight_requests=${VLLM_MAX_INFLIGHT_REQUESTS:-32}" \
++    "speco.standalone_tq_producer.per_endpoint_concurrency=${VLLM_PER_ENDPOINT_CONCURRENCY:-16}" \
++    "speco.standalone_tq_producer.max_sequence_length=${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++    "speco.standalone_tq_producer.max_feature_length=${PRODUCER_MAX_FEATURE_LENGTH}" \
++    "speco.standalone_tq_producer.generation_max_tokens=${PRODUCER_GENERATION_MAX_TOKENS}" \
++    "speco.standalone_tq_producer.shuffle=${PRODUCER_SHUFFLE}" \
++    "speco.standalone_tq_producer.shuffle_seed=${PRODUCER_SHUFFLE_SEED:-42}" \
++    trainer.device=npu \
++    trainer.project_name=verl_dflare_drafter \
++    trainer.experiment_name=qwen3_4b_dflare_separate_training_npu_4card \
++    'trainer.logger=["console"]' \
++    "${source_overrides[@]}" \
++    "$@"
+diff --git a/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh b/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh
+new file mode 100755
+index 0000000..d691e0e
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/03_stage2_separate_training_npu_8card.sh
+@@ -0,0 +1,245 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -euo pipefail
++
++# Ascend 910B 8-card (8 x 64 GB HBM) Stage 2 / standalone paper-faithful training
++# script for a Qwen3-4B DFlare drafter (7 draft layers over 9 target layers, B=16).
++#
++# Matches AngelSlim/Qwen3-4b-dflare & DFlare paper (Sec. 4 & Appendix A.1) combined
++# with verl-SpeCo DFlare adaptations:
++#   - Target Qwen3-4B: 36 layers, hidden_size=2560, intermediate_size=9728, 32 heads
++#   - 7 draft layers over 9 uniformly spaced target layers:
++#       vLLM 1-based [2,6,10,14,18,22,26,30,34] -> 0-based [1,5,9,13,17,21,25,29,33]
++#   - mask_token_id=151669, block_size=16, max_sequence_length=3072
++#   - Full sequence (no window crop): dflare_max_window=0, preserve_prompt_hidden_states=true,
++#     max_feature_length=0
++#   - Exact full-vocabulary CE (dflare_loss_mode=full_vocab) with chunked CE
++#     (dflare_ce_chunk_size=1024) + activation checkpointing for 64 GB 910B HBM safety
++#   - Progressive position-weight decay schedule (Appendix A.1):
++#       dflare_gamma_schedule=epoch_step (gamma: 4.5 -> 9.5, +1.0 per epoch over 6 epochs)
++#       (also supports DFLARE_GAMMA_SCHEDULE=linear for Eq. 6 or fixed for constant 7.0)
++#   - AdamW, lr=6e-4, cosine schedule with 4% warmup over 6 epochs
++#   - Global batch size = TRAIN_NPUS(8) * BATCH_SIZE_PER_GPU:
++#       BATCH_SIZE_PER_GPU=4 -> GBS=32 (paper 800K/ablation setting, safe 910B default)
++#       BATCH_SIZE_PER_GPU=8 -> GBS=64 (paper 2.4M main setting)
++#     Note: verl-SpeCo saved_hidden reference training requires gradient_accumulation_steps=1.
++#
++# Prerequisites:
++#   Run Stage 1 first (examples/qwen3-4b-dflare/02_stage1_data_prep_npu_8card.sh) to
++#   produce the standalone_raw_hidden directory, then point TRAIN_FILE to that directory.
++
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++# ---------- Paths & 8-card NPU resources ----------
++DATA_SOURCE=${DATA_SOURCE:-saved_hidden} # saved_hidden (Stage 2) | online
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++TRAIN_FILE=${TRAIN_FILE:-/path/to/qwen3_4b_dflare_raw_hidden_dir}
++DRAFTER_PATH=${DRAFTER_PATH:-}
++DRAFT_CKPTS_DIR=${DRAFT_CKPTS_DIR:-/path/to/qwen3_4b_dflare_draft_checkpoints_npu_8card}
++PYTHON_BIN=${PYTHON_BIN:-python3}
++
++DEVICE_ENV=${DEVICE_ENV:-ASCEND_RT_VISIBLE_DEVICES}
++TRAIN_DEVICES=${TRAIN_DEVICES:-0,1,2,3,4,5,6,7}
++TRAIN_NPUS=${TRAIN_NPUS:-8}
++TRAINING_STRATEGY=${TRAINING_STRATEGY:-ddp} # ddp | fsdp2
++
++SPECO_VLLM_ENDPOINTS=${SPECO_VLLM_ENDPOINTS:-'[http://127.0.0.1:8000/v1]'}
++VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34]'}
++
++# ---------- Paper-faithful Qwen3-4B DFlare architecture & loss ----------
++DFLARE_BLOCK_SIZE=${DFLARE_BLOCK_SIZE:-16}
++# Paper uses 512 anchors/seq with CUDA FlexAttention. Because Qwen3-4B still has 32
++# attention heads, 256 anchors is the safe 910B 64 GB HBM default under dense SDPA
++# (DFLARE_NPU_FUSION_ATTENTION=false) with BATCH_SIZE_PER_GPU=4 packed; set 512 when
++# DFLARE_NPU_FUSION_ATTENTION=true is verified on your CANN version or BATCH_SIZE_PER_GPU=2.
++DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-256}
++DFLARE_NUM_HIDDEN_LAYERS=${DFLARE_NUM_HIDDEN_LAYERS:-7}
++DFLARE_NUM_TARGET_LAYERS=${DFLARE_NUM_TARGET_LAYERS:-9}
++DFLARE_MASK_TOKEN_ID=${DFLARE_MASK_TOKEN_ID:-151669} # matches AngelSlim/Qwen3-4b-dflare
++DFLARE_FUSION_INIT_MODE=${DFLARE_FUSION_INIT_MODE:-distance_prior}
++DFLARE_FUSION_INIT_ALPHA=${DFLARE_FUSION_INIT_ALPHA:-2.0}
++DFLARE_USE_HETEROGENEOUS_KV=${DFLARE_USE_HETEROGENEOUS_KV:-true}
++DFLARE_USE_FUSION_SOFTMAX=${DFLARE_USE_FUSION_SOFTMAX:-true}
++
++# Full-sequence & exact full-vocab CE with 910B 64 GB HBM guards.
++DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0} # 0 disables trainer-side sequence cropping
++DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-full_vocab}
++DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++DFLARE_ACTIVATION_CHECKPOINTING=${DFLARE_ACTIVATION_CHECKPOINTING:-true}
++DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
++DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++# Bound packed sequence length to 3072 (exact multiple of block_size=16 and paper max_seq_len)
++# for a strict Ascend 910B 64 GB HBM ceiling. Note: when BATCH_SIZE_PER_GPU > 1, samples beyond
++# max_packed_len in a micro-batch are skipped by _pack(); set DFLARE_MAX_PACKED_LEN=0 (or
++# >= BATCH_SIZE_PER_GPU * 3072) to disable dropping if HBM permits.
++DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-3072}
++
++# Progressive position-weight decay (paper Appendix A.1: gamma0=4.5, +1.0/epoch -> 9.5).
++DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-epoch_step} # epoch_step | linear | fixed
++DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
++DFLARE_GAMMA_START=${DFLARE_GAMMA_START:-4.5}
++DFLARE_GAMMA_MAX=${DFLARE_GAMMA_MAX:-9.5}
++DFLARE_GAMMA_EPOCH_INCREMENT=${DFLARE_GAMMA_EPOCH_INCREMENT:-1.0}
++
++# ---------- Paper training schedule (auto-derived from dataset size & 6 epochs) ----------
++PRODUCER_MAX_SEQUENCE_LENGTH=${PRODUCER_MAX_SEQUENCE_LENGTH:-3072}
++PRODUCER_MAX_FEATURE_LENGTH=${PRODUCER_MAX_FEATURE_LENGTH:-0}
++PRODUCER_GENERATION_MAX_TOKENS=${PRODUCER_GENERATION_MAX_TOKENS:-2560}
++BATCH_SIZE_PER_GPU=${BATCH_SIZE_PER_GPU:-4} # 4 -> GBS=32 (800K/ablation); 8 -> GBS=64 (2.4M)
++EPOCHS=${EPOCHS:-6}
++LEARNING_RATE=${LEARNING_RATE:-6e-4}
++LR_SCHEDULER_TYPE=${LR_SCHEDULER_TYPE:-global_cosine}
++WARMUP_RATIO=${WARMUP_RATIO:-0.04}
++MIN_LR_RATIO=${MIN_LR_RATIO:-0.0}
++
++# Auto-detect sample count from saved_hidden manifest.jsonl or JSONL input when NUM_SAMPLES is unset.
++if [[ -z "${NUM_SAMPLES:-}" ]]; then
++    if [[ "${DATA_SOURCE}" == "saved_hidden" && -f "${TRAIN_FILE}/manifest.jsonl" ]]; then
++        NUM_SAMPLES=$(wc -l < "${TRAIN_FILE}/manifest.jsonl" | tr -d '[:space:]')
++    elif [[ -f "${TRAIN_FILE}" && "${TRAIN_FILE,,}" == *.jsonl ]]; then
++        NUM_SAMPLES=$(wc -l < "${TRAIN_FILE}" | tr -d '[:space:]')
++    else
++        NUM_SAMPLES=100000
++    fi
++fi
++
++GLOBAL_BATCH_SIZE=$((TRAIN_NPUS * BATCH_SIZE_PER_GPU))
++STEPS_PER_EPOCH=${STEPS_PER_EPOCH:-$((NUM_SAMPLES / GLOBAL_BATCH_SIZE))}
++if (( STEPS_PER_EPOCH < 1 )); then
++    STEPS_PER_EPOCH=1
++fi
++MAX_STEPS=${MAX_STEPS:-$((STEPS_PER_EPOCH * EPOCHS))}
++LR_DECAY_STEPS=${LR_DECAY_STEPS:-${MAX_STEPS}}
++if [[ -z "${LR_WARMUP_STEPS:-}" ]]; then
++    LR_WARMUP_STEPS=$("${PYTHON_BIN}" -c "m=int(${MAX_STEPS}); r=float(${WARMUP_RATIO}); print(min(max(int(round(m*r)), 1), max(m-1, 0)))")
++fi
++SAVE_INTERVAL_STEPS=${SAVE_INTERVAL_STEPS:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_STEPS_PER_EPOCH=${DFLARE_GAMMA_STEPS_PER_EPOCH:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_TOTAL_STEPS=${DFLARE_GAMMA_TOTAL_STEPS:-${MAX_STEPS}}
++
++SCHEDULER_MAX_PENDING=${PRODUCER_MAX_PENDING_SAMPLES:-1024}
++CONSUMER_BATCH_WORKERS=${CONSUMER_BATCH_WORKERS:-8}
++CONSUMER_PREFETCH_BATCHES=${CONSUMER_PREFETCH_BATCHES:-4}
++if [[ -z "${PRODUCER_SHUFFLE:-}" ]]; then
++    case "${TRAIN_FILE,,}" in
++        *.parquet|*.pq) PRODUCER_SHUFFLE=false ;;
++        *) PRODUCER_SHUFFLE=true ;;
++    esac
++fi
++
++echo "[Qwen3-4B DFlare Stage 2 NPU 8-card] samples=${NUM_SAMPLES} gbs=${GLOBAL_BATCH_SIZE} " \
++     "epochs=${EPOCHS} steps_per_epoch=${STEPS_PER_EPOCH} max_steps=${MAX_STEPS} " \
++     "warmup=${LR_WARMUP_STEPS} gamma_schedule=${DFLARE_GAMMA_SCHEDULE}"
++
++export "${DEVICE_ENV}=${TRAIN_DEVICES}" SPECO_VLLM_ENDPOINTS
++source_overrides=()
++if [[ "${DATA_SOURCE}" == "online" ]]; then
++    "${PYTHON_BIN}" tools/wait_for_vllm_endpoints.py \
++        --endpoints "${SPECO_VLLM_ENDPOINTS}" \
++        --timeout-seconds "${VLLM_READY_TIMEOUT_SECONDS:-120}"
++    source_overrides+=(
++        "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}"
++    )
++fi
++
++PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher \
++    speco.draft_training.runtime_backend=ray \
++    speco.draft_training.standalone=True \
++    speco.draft_training.nnodes=1 \
++    "speco.draft_training.num_gpus_per_node=${TRAIN_NPUS}" \
++    "speco.draft_training.data_source=${DATA_SOURCE}" \
++    "speco.draft_training.scheduler.low_watermark_samples=${SCHEDULER_LOW_WATERMARK_SAMPLES:-$((SCHEDULER_MAX_PENDING / 2))}" \
++    "speco.draft_training.scheduler.high_watermark_samples=${SCHEDULER_HIGH_WATERMARK_SAMPLES:-${SCHEDULER_MAX_PENDING}}" \
++    "data.train_files=${TRAIN_FILE}" \
++    "actor_rollout_ref.model.path=${MODEL_PATH}" \
++    actor_rollout_ref.actor.strategy=fsdp2 \
++    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
++    actor_rollout_ref.rollout.drafter.enable=True \
++    actor_rollout_ref.rollout.drafter.enable_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLARE \
++    "actor_rollout_ref.rollout.drafter.model_path=${DRAFTER_PATH}" \
++    "actor_rollout_ref.rollout.drafter.checkpoint_path=${DRAFT_CKPTS_DIR}" \
++    actor_rollout_ref.rollout.drafter.training.mode=offline \
++    "actor_rollout_ref.rollout.drafter.training.strategy=${TRAINING_STRATEGY}" \
++    actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=1 \
++    actor_rollout_ref.rollout.drafter.training.use_logits=False \
++    actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states=true \
++    "actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE}" \
++    "actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=${CONSUMER_BATCH_WORKERS}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_batches=${CONSUMER_PREFETCH_BATCHES}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_block_size=${DFLARE_BLOCK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=${DFLARE_NUM_HIDDEN_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=${DFLARE_NUM_TARGET_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_mask_token_id=${DFLARE_MASK_TOKEN_ID}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_mode=${DFLARE_FUSION_INIT_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_alpha=${DFLARE_FUSION_INIT_ALPHA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_heterogeneous_kv=${DFLARE_USE_HETEROGENEOUS_KV}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_fusion_softmax=${DFLARE_USE_FUSION_SOFTMAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=${DFLARE_GAMMA_SCHEDULE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=${DFLARE_LOSS_DECAY_GAMMA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_start=${DFLARE_GAMMA_START}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_max=${DFLARE_GAMMA_MAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_steps_per_epoch=${DFLARE_GAMMA_STEPS_PER_EPOCH}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_epoch_increment=${DFLARE_GAMMA_EPOCH_INCREMENT}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_total_steps=${DFLARE_GAMMA_TOTAL_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=${DFLARE_LOSS_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=${DFLARE_ACTIVATION_CHECKPOINTING}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=${DFLARE_NPU_FUSION_ATTENTION}" \
++    "actor_rollout_ref.rollout.drafter.training.max_steps=${MAX_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${BATCH_SIZE_PER_GPU}" \
++    actor_rollout_ref.rollout.drafter.training.optimizer=adamw \
++    "actor_rollout_ref.rollout.drafter.training.lr=${LEARNING_RATE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_warmup_steps=${LR_WARMUP_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_scheduler_type=${LR_SCHEDULER_TYPE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_decay_steps=${LR_DECAY_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.min_lr_ratio=${MIN_LR_RATIO}" \
++    "actor_rollout_ref.rollout.drafter.training.save_interval_steps=${SAVE_INTERVAL_STEPS}" \
++    actor_rollout_ref.rollout.drafter.training.save_final_checkpoint=true \
++    "speco.standalone_tq_producer.max_pending_samples=${SCHEDULER_MAX_PENDING}" \
++    "speco.standalone_tq_producer.max_inflight_requests=${VLLM_MAX_INFLIGHT_REQUESTS:-64}" \
++    "speco.standalone_tq_producer.per_endpoint_concurrency=${VLLM_PER_ENDPOINT_CONCURRENCY:-16}" \
++    "speco.standalone_tq_producer.max_sequence_length=${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++    "speco.standalone_tq_producer.max_feature_length=${PRODUCER_MAX_FEATURE_LENGTH}" \
++    "speco.standalone_tq_producer.generation_max_tokens=${PRODUCER_GENERATION_MAX_TOKENS}" \
++    "speco.standalone_tq_producer.shuffle=${PRODUCER_SHUFFLE}" \
++    "speco.standalone_tq_producer.shuffle_seed=${PRODUCER_SHUFFLE_SEED:-42}" \
++    trainer.device=npu \
++    trainer.project_name=verl_dflare_drafter \
++    trainer.experiment_name=qwen3_4b_dflare_separate_training_npu_8card \
++    'trainer.logger=["console"]' \
++    "${source_overrides[@]}" \
++    "$@"
+diff --git a/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_4card.sh b/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_4card.sh
+new file mode 100755
+index 0000000..8d61e94
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_4card.sh
+@@ -0,0 +1,246 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -x
++
++# Ascend 910B 4-card (4 x 64 GB HBM) paper-faithful online GRPO co-training script
++# for a Qwen3-4B DFlare drafter against:
++#   - verl-SpeCo v0.2.1 + DFlare adaptation (full-sequence collection + sp=1 sparse capture)
++#   - vllm 0.26.0 + vllm-0.26.0-dflare.patch (or import-only fallback)
++#   - vllm_ascend 0.26.0rc2.dev45+g57179dd3e + vllm-ascend-0.26.0rc2-dflare.patch
++#
++# Supports both MRV1 (AscendDflashProposer, VLLM_USE_V2_MODEL_RUNNER=0, default)
++# and MRV2 (AscendDFlashSpeculator, VLLM_USE_V2_MODEL_RUNNER=1).
++#
++# Key Qwen3-4B 4-card 910B adaptations:
++#   1) Parallel layout tailored for 4x 910B (0..3):
++#      - gen_tp=1 (4 independent vLLM rollout replicas, zero TP AllReduce during
++#        speculative decoding; override GEN_TP=2 for 2 replicas if preferred)
++#      - train_sp=2 (2 DP groups x Ulysses SP=2; TRAIN_SP=1 also stays sparse
++#        automatically via OLD_LOGPROB_SPARSE_CAPTURE_KEY)
++#      - data.train_batch_size=32, ppo_mini_batch_size=16, rollout.n=4
++#   2) Paper-faithful full-sequence mode ON by default (DFLARE_FULL_SEQUENCE=1):
++#      - hidden_state_window_mode=full + dflare_max_window=0
++#      - HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=3072 + DFLARE_MAX_PACKED_LEN=3072
++#      - dflare_loss_mode=full_vocab + dflare_ce_chunk_size=1024 + activation_checkpointing
++#      - dflare_mask_token_id=151669, rollout.temperature=0.6, spec_verify_tokens=15
++#   3) Mandatory 910B runtime guards:
++#      - additional_config.weight_nz_mode=0 (required for in-place SHM kv_proj_target sync)
++#      - compilation_config.cudagraph_mode=FULL_DECODE_ONLY (ACLGraph capture/replay)
++#      - ARM libjemalloc purge + actor/ref/drafter offload + park_hccl_after_drafter_training
++
++export VLLM_USE_V1="${VLLM_USE_V1:-1}"
++export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-0}"
++export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3}"
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++project_name=${PROJECT_NAME:-verl_grpo_example_dflare_drafter}
++exp_name=${EXP_NAME:-qwen3_4b_dflare_drafter_vllm_npu_4card_paper}
++
++# ---------- 4-card 910B topology for Qwen3-4B ----------
++gen_tp=${GEN_TP:-1} # 4 parallel rollout replicas (no TP comm overhead on Qwen3-4B)
++train_sp=${TRAIN_SP:-2}
++ppo_npus_per_node=${SPECO_ACCELERATOR_COUNT:-4}
++ray_num_cpus=${SPECO_RAY_NUM_CPUS:-32}
++ray_worker_soft_limit=${SPECO_RAY_WORKER_SOFT_LIMIT:-4}
++
++# ---------- Model & RL dataset paths ----------
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++CKPTS_DIR=${CKPTS_DIR:-/path/to/qwen3_4b_dflare_online_rl_checkpoints_npu_4card}
++# Online GRPO training requires RL parquet datasets (with prompt, data_source, reward_model, etc.).
++TRAIN_FILE=${TRAIN_FILE:-/path/to/rl_train.parquet}
++TEST_FILE=${TEST_FILE:-/path/to/rl_val.parquet}
++# Point to Stage-2 Qwen3-4B DFlare checkpoint (or AngelSlim/Qwen3-4b-dflare).
++DRAFTER_PATH=${DRAFTER_PATH:-/path/to/qwen3_4b_dflare_stage2_checkpoint}
++
++# ---------- Paper-faithful full-sequence collection & loss ----------
++DFLARE_FULL_SEQUENCE=${DFLARE_FULL_SEQUENCE:-1}
++DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
++DFLARE_MASK_TOKEN_ID=${DFLARE_MASK_TOKEN_ID:-151669} # matches AngelSlim/Qwen3-4b-dflare
++if [[ "${DFLARE_FULL_SEQUENCE}" == "1" ]]; then
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-full}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-128}
++    DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-full_vocab}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-1}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-0}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++    # Paper max_sequence_length=3072 (exact multiple of block_size=16).
++    HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-3072}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-3072}
++else
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-front}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-512}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-64}
++    DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-restricted_ce}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-0}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-4}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-16384}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-false}
++    HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-null}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
++fi
++HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE:-512}
++HIDDEN_STATE_MIN_RESPONSE_TOKENS=${HIDDEN_STATE_MIN_RESPONSE_TOKENS:-null}
++
++# ---------- Online RL & Drafter optimization schedule ----------
++TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-200}
++COLLECT_INTERVAL_STEPS=${COLLECT_INTERVAL_STEPS:-5}
++TRAINING_INTERVAL_STEPS=${TRAINING_INTERVAL_STEPS:-5}
++DRAFTER_TRAIN_STEPS_PER_CYCLE=${DRAFTER_TRAIN_STEPS_PER_CYCLE:-10}
++DRAFTER_LR=${DRAFTER_LR:-1e-4}
++# fixed (7.0) for warm-started Stage-2 drafter; set linear (4.5 -> 9.5) for paper Eq. 6 ramp.
++DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-fixed} # fixed | linear | epoch_step
++DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
++DFLARE_GAMMA_START=${DFLARE_GAMMA_START:-4.5}
++DFLARE_GAMMA_MAX=${DFLARE_GAMMA_MAX:-9.5}
++DFLARE_GAMMA_TOTAL_STEPS=${DFLARE_GAMMA_TOTAL_STEPS:-$(( (TOTAL_TRAINING_STEPS / TRAINING_INTERVAL_STEPS) * DRAFTER_TRAIN_STEPS_PER_CYCLE ))}
++
++TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-32}
++ROLLOUT_N=${ROLLOUT_N:-4}
++ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.65}
++MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-512}
++MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
++
++PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
++    algorithm.adv_estimator=grpo \
++    transfer_queue.enable=False \
++    ray_kwargs.ray_init.num_cpus=${ray_num_cpus} \
++    +ray_kwargs.ray_init._system_config.prestart_worker_first_driver=false \
++    +ray_kwargs.ray_init._system_config.num_workers_soft_limit=${ray_worker_soft_limit} \
++    data.train_files=${TRAIN_FILE} \
++    data.val_files=${TEST_FILE} \
++    data.train_batch_size=${TRAIN_BATCH_SIZE} \
++    data.max_prompt_length=${MAX_PROMPT_LENGTH} \
++    data.max_response_length=${MAX_RESPONSE_LENGTH} \
++    data.filter_overlong_prompts=True \
++    data.filter_overlong_prompts_workers=64 \
++    data.truncation='error' \
++    actor_rollout_ref.rollout.temperature=0.6 \
++    actor_rollout_ref.model.path=${MODEL_PATH} \
++    actor_rollout_ref.actor.optim.lr=1e-6 \
++    actor_rollout_ref.model.use_remove_padding=True \
++    actor_rollout_ref.actor.ppo_mini_batch_size=16 \
++    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.actor.use_kl_loss=True \
++    actor_rollout_ref.actor.kl_loss_coef=0.001 \
++    actor_rollout_ref.actor.kl_loss_type=low_var_kl \
++    actor_rollout_ref.actor.entropy_coeff=0 \
++    actor_rollout_ref.actor.calculate_entropy=False \
++    actor_rollout_ref.model.enable_gradient_checkpointing=True \
++    actor_rollout_ref.actor.fsdp_config.param_offload=True \
++    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
++    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp} \
++    actor_rollout_ref.actor.ulysses_sequence_parallel_size=${train_sp} \
++    actor_rollout_ref.ref.ulysses_sequence_parallel_size=${train_sp} \
++    actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True \
++    actor_rollout_ref.actor.use_dynamic_bsz=True \
++    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True \
++    actor_rollout_ref.rollout.name=vllm \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY" \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512]" \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=512 \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0 \
++    actor_rollout_ref.rollout.enforce_eager=False \
++    actor_rollout_ref.rollout.enable_chunked_prefill=True \
++    actor_rollout_ref.rollout.enable_prefix_caching=True \
++    actor_rollout_ref.rollout.max_num_seqs=128 \
++    actor_rollout_ref.rollout.max_num_batched_tokens=12288 \
++    actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL} \
++    actor_rollout_ref.rollout.n=${ROLLOUT_N} \
++    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.ref.fsdp_config.param_offload=True \
++    actor_rollout_ref.rollout.drafter.enable=True \
++    actor_rollout_ref.rollout.drafter.enable_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.model_path=${DRAFTER_PATH} \
++    actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLARE \
++    actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=True \
++    actor_rollout_ref.rollout.drafter.training.old_logprob_hidden_capture_impl=forward_hook \
++    actor_rollout_ref.rollout.drafter.training.dflare_block_size=16 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS} \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=7 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=9 \
++    actor_rollout_ref.rollout.drafter.training.dflare_mask_token_id=${DFLARE_MASK_TOKEN_ID} \
++    actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW} \
++    actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=${DFLARE_LOSS_MODE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=${DFLARE_GAMMA_SCHEDULE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=${DFLARE_LOSS_DECAY_GAMMA} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_start=${DFLARE_GAMMA_START} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_max=${DFLARE_GAMMA_MAX} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_total_steps=${DFLARE_GAMMA_TOTAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=true \
++    actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=${DFLARE_NPU_FUSION_ATTENTION} \
++    actor_rollout_ref.rollout.drafter.training.lr=${DRAFTER_LR} \
++    actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${DRAFTER_BATCH_SIZE_PER_GPU} \
++    actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE} \
++    actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN} \
++    actor_rollout_ref.rollout.drafter.training.is_offload_param=True \
++    actor_rollout_ref.rollout.drafter.training.is_offload_optimizer=True \
++    actor_rollout_ref.rollout.drafter.training.park_hccl_after_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.rollout.spec_steps=1 \
++    actor_rollout_ref.rollout.drafter.rollout.spec_topk=1 \
++    actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=15 \
++    actor_rollout_ref.rollout.drafter.training.step=${DRAFTER_TRAIN_STEPS_PER_CYCLE} \
++    actor_rollout_ref.rollout.drafter.training.max_collect_samples_per_step_per_replica=16 \
++    actor_rollout_ref.rollout.drafter.training.max_collect_tokens_per_step_per_replica=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_mode=${HIDDEN_STATE_WINDOW_MODE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_min_response_tokens=${HIDDEN_STATE_MIN_RESPONSE_TOKENS} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_max_tokens_per_sample=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.collect_interval_steps=${COLLECT_INTERVAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.training_interval_steps=${TRAINING_INTERVAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.publish_async=False \
++    actor_rollout_ref.rollout.drafter.training.publish_dtype=bf16 \
++    actor_rollout_ref.rollout.drafter.training.publish_trainable_only_export=True \
++    actor_rollout_ref.rollout.drafter.training.draft_update_weights_bucket_megabytes=512 \
++    actor_rollout_ref.rollout.drafter.training.draft_update_pause_generation=True \
++    actor_rollout_ref.rollout.drafter.training.draft_update_flush_before=False \
++    actor_rollout_ref.rollout.drafter.training.draft_update_flush_after=True \
++    actor_rollout_ref.rollout.load_format="auto" \
++    actor_rollout_ref.actor.strategy=fsdp2 \
++    algorithm.use_kl_in_reward=False \
++    trainer.device=npu \
++    trainer.val_before_train=False \
++    trainer.critic_warmup=0 \
++    trainer.logger='["console"]' \
++    trainer.project_name=${project_name} \
++    trainer.experiment_name=${exp_name} \
++    trainer.n_gpus_per_node=${ppo_npus_per_node} \
++    trainer.nnodes=1 \
++    trainer.default_local_dir=${CKPTS_DIR} \
++    trainer.total_training_steps=${TOTAL_TRAINING_STEPS} \
++    trainer.save_freq=20 \
++    trainer.test_freq=5 \
++    trainer.total_epochs=6 "$@"
+diff --git a/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_8card.sh b/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_8card.sh
+new file mode 100755
+index 0000000..05d23a7
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_8card.sh
+@@ -0,0 +1,255 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -x
++
++# Ascend 910B 8-card (8 x 64 GB HBM) paper-faithful online GRPO co-training script
++# for a Qwen3-4B DFlare drafter against:
++#   - verl-SpeCo v0.2.1 + DFlare adaptation (full-sequence collection + sp=1 sparse capture)
++#   - vllm 0.26.0 + vllm-0.26.0-dflare.patch (or import-only fallback)
++#   - vllm_ascend 0.26.0rc2.dev45+g57179dd3e + vllm-ascend-0.26.0rc2-dflare.patch
++#
++# Supports both MRV1 (AscendDflashProposer, VLLM_USE_V2_MODEL_RUNNER=0, default)
++# and MRV2 (AscendDFlashSpeculator, VLLM_USE_V2_MODEL_RUNNER=1).
++#
++# Key Qwen3-4B paper-faithful & 910B 8-card adaptations:
++#   1) Parallel layout tailored for Qwen3-4B (hidden_size=2560, ~8 GB bf16 weights):
++#      - 8x 910B (0..7), gen_tp=1 (8 independent vLLM rollout replicas, zero TP AllReduce
++#        during speculative decoding; override GEN_TP=2 if preferred)
++#      - train_sp=2 (Ulysses SP=2 for 4096-token responses; TRAIN_SP=1 also stays sparse
++#        automatically via OLD_LOGPROB_SPARSE_CAPTURE_KEY)
++#   2) Paper-faithful full-sequence mode ON by default (DFLARE_FULL_SEQUENCE=1):
++#      - hidden_state_window_mode=full (variable-length full prompt+response capture)
++#      - dflare_max_window=0 (no 512-token trainer-side cropping)
++#      - max_collect_tokens_per_step_per_replica=0 (no per-replica token truncation)
++#      - uniform random anchor sampling over the full response (block_size=16, mask_token_id=151669)
++#      - exact full-vocab CE (dflare_loss_mode=full_vocab) with chunked CE
++#        (dflare_ce_chunk_size=1024) + activation checkpointing for 64 GB HBM safety
++#      - rollout.temperature=0.6 (matches DFlare paper target sampling temperature)
++#      - spec_verify_tokens=15 (= dflare_block_size - 1)
++#   3) Gamma schedule in online co-training:
++#      - Warm-starting from Stage 2 / AngelSlim/Qwen3-4b-dflare: DFLARE_GAMMA_SCHEDULE=fixed (7.0).
++#      - Progressive paper Eq. 6 ramp: set DFLARE_GAMMA_SCHEDULE=linear (4.5 -> 9.5).
++#   4) Mandatory 910B runtime guards:
++#      - additional_config.weight_nz_mode=0 (required for in-place SHM kv_proj_target sync)
++#      - compilation_config.cudagraph_mode=FULL_DECODE_ONLY (ACLGraph capture/replay)
++#      - ARM libjemalloc purge + actor/ref/drafter offload + park_hccl_after_drafter_training
++
++export VLLM_USE_V1="${VLLM_USE_V1:-1}"
++export VLLM_USE_V2_MODEL_RUNNER="${VLLM_USE_V2_MODEL_RUNNER:-0}"
++export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++project_name=${PROJECT_NAME:-verl_grpo_example_dflare_drafter}
++exp_name=${EXP_NAME:-qwen3_4b_dflare_drafter_vllm_npu_8card_paper}
++
++# ---------- 8-card 910B topology for Qwen3-4B ----------
++gen_tp=${GEN_TP:-1} # 8 parallel rollout replicas (no TP comm overhead on Qwen3-4B)
++train_sp=${TRAIN_SP:-2}
++ppo_npus_per_node=${SPECO_ACCELERATOR_COUNT:-8}
++ray_num_cpus=${SPECO_RAY_NUM_CPUS:-64}
++ray_worker_soft_limit=${SPECO_RAY_WORKER_SOFT_LIMIT:-8}
++
++# ---------- Model & RL dataset paths ----------
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++CKPTS_DIR=${CKPTS_DIR:-/path/to/qwen3_4b_dflare_online_rl_checkpoints_npu_8card}
++# Online GRPO training requires RL parquet datasets (with prompt, data_source, reward_model, etc.).
++TRAIN_FILE=${TRAIN_FILE:-/path/to/rl_train.parquet}
++TEST_FILE=${TEST_FILE:-/path/to/rl_val.parquet}
++# Point to Stage-2 Qwen3-4B DFlare checkpoint (or AngelSlim/Qwen3-4b-dflare).
++DRAFTER_PATH=${DRAFTER_PATH:-/path/to/qwen3_4b_dflare_stage2_checkpoint}
++
++# ---------- Paper-faithful full-sequence collection & loss ----------
++# Default DFLARE_FULL_SEQUENCE=1 enables full prompt+response capture and uniform random
++# anchor sampling across the full response (paper mode). Set =0 for legacy 512-token window.
++DFLARE_FULL_SEQUENCE=${DFLARE_FULL_SEQUENCE:-1}
++DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
++DFLARE_MASK_TOKEN_ID=${DFLARE_MASK_TOKEN_ID:-151669} # matches AngelSlim/Qwen3-4b-dflare
++if [[ "${DFLARE_FULL_SEQUENCE}" == "1" ]]; then
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-full}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
++    # 128 anchors/packed-row is safe under dense SDPA on 64 GB HBM; raise to 256/512 when
++    # DFLARE_NPU_FUSION_ATTENTION=true is verified on your CANN version.
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-128}
++    DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-full_vocab}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-1}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-0}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++    # Paper max_sequence_length=3072 (exact multiple of block_size=16): bounds both
++    # per-sample full-sequence capture and packed row length inside 910B 64 GB HBM.
++    HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-3072}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-3072}
++else
++    HIDDEN_STATE_WINDOW_MODE=${HIDDEN_STATE_WINDOW_MODE:-front}
++    DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-512}
++    DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-64}
++    DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-restricted_ce}
++    DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-0}
++    DRAFTER_BATCH_SIZE_PER_GPU=${DRAFTER_BATCH_SIZE_PER_GPU:-4}
++    MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA:-16384}
++    DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-false}
++    HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE:-null}
++    DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-0}
++fi
++HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE:-512}
++HIDDEN_STATE_MIN_RESPONSE_TOKENS=${HIDDEN_STATE_MIN_RESPONSE_TOKENS:-null}
++
++# ---------- Online RL & Drafter optimization schedule ----------
++TOTAL_TRAINING_STEPS=${TOTAL_TRAINING_STEPS:-200}
++COLLECT_INTERVAL_STEPS=${COLLECT_INTERVAL_STEPS:-5}
++TRAINING_INTERVAL_STEPS=${TRAINING_INTERVAL_STEPS:-5}
++DRAFTER_TRAIN_STEPS_PER_CYCLE=${DRAFTER_TRAIN_STEPS_PER_CYCLE:-10}
++DRAFTER_LR=${DRAFTER_LR:-1e-4}
++# fixed (7.0) for warm-started Stage-2 drafter; set linear (4.5 -> 9.5) for paper Eq. 6 ramp.
++DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-fixed} # fixed | linear | epoch_step
++DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
++DFLARE_GAMMA_START=${DFLARE_GAMMA_START:-4.5}
++DFLARE_GAMMA_MAX=${DFLARE_GAMMA_MAX:-9.5}
++DFLARE_GAMMA_TOTAL_STEPS=${DFLARE_GAMMA_TOTAL_STEPS:-$(( (TOTAL_TRAINING_STEPS / TRAINING_INTERVAL_STEPS) * DRAFTER_TRAIN_STEPS_PER_CYCLE ))}
++
++ROLLOUT_GPU_MEM_UTIL=${ROLLOUT_GPU_MEM_UTIL:-0.70}
++MAX_PROMPT_LENGTH=${MAX_PROMPT_LENGTH:-512}
++MAX_RESPONSE_LENGTH=${MAX_RESPONSE_LENGTH:-4096}
++
++PYTHONUNBUFFERED=1 python3 -m verl_speco.main \
++    algorithm.adv_estimator=grpo \
++    transfer_queue.enable=False \
++    ray_kwargs.ray_init.num_cpus=${ray_num_cpus} \
++    +ray_kwargs.ray_init._system_config.prestart_worker_first_driver=false \
++    +ray_kwargs.ray_init._system_config.num_workers_soft_limit=${ray_worker_soft_limit} \
++    data.train_files=${TRAIN_FILE} \
++    data.val_files=${TEST_FILE} \
++    data.train_batch_size=64 \
++    data.max_prompt_length=${MAX_PROMPT_LENGTH} \
++    data.max_response_length=${MAX_RESPONSE_LENGTH} \
++    data.filter_overlong_prompts=True \
++    data.filter_overlong_prompts_workers=128 \
++    data.truncation='error' \
++    actor_rollout_ref.rollout.temperature=0.6 \
++    actor_rollout_ref.model.path=${MODEL_PATH} \
++    actor_rollout_ref.actor.optim.lr=1e-6 \
++    actor_rollout_ref.model.use_remove_padding=True \
++    actor_rollout_ref.actor.ppo_mini_batch_size=16 \
++    actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.actor.use_kl_loss=True \
++    actor_rollout_ref.actor.kl_loss_coef=0.001 \
++    actor_rollout_ref.actor.kl_loss_type=low_var_kl \
++    actor_rollout_ref.actor.entropy_coeff=0 \
++    actor_rollout_ref.actor.calculate_entropy=False \
++    actor_rollout_ref.model.enable_gradient_checkpointing=True \
++    actor_rollout_ref.actor.fsdp_config.param_offload=True \
++    actor_rollout_ref.actor.fsdp_config.optimizer_offload=True \
++    actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.rollout.tensor_model_parallel_size=${gen_tp} \
++    actor_rollout_ref.actor.ulysses_sequence_parallel_size=${train_sp} \
++    actor_rollout_ref.ref.ulysses_sequence_parallel_size=${train_sp} \
++    actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True \
++    actor_rollout_ref.actor.use_dynamic_bsz=True \
++    actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True \
++    actor_rollout_ref.rollout.name=vllm \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_mode="FULL_DECODE_ONLY" \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.cudagraph_capture_sizes="[1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 256, 320, 384, 448, 512]" \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.compilation_config.max_cudagraph_capture_size=512 \
++    +actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0 \
++    actor_rollout_ref.rollout.enforce_eager=False \
++    actor_rollout_ref.rollout.enable_chunked_prefill=True \
++    actor_rollout_ref.rollout.enable_prefix_caching=True \
++    actor_rollout_ref.rollout.max_num_seqs=128 \
++    actor_rollout_ref.rollout.max_num_batched_tokens=16384 \
++    actor_rollout_ref.rollout.gpu_memory_utilization=${ROLLOUT_GPU_MEM_UTIL} \
++    actor_rollout_ref.rollout.n=5 \
++    actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=4 \
++    actor_rollout_ref.ref.fsdp_config.param_offload=True \
++    actor_rollout_ref.rollout.drafter.enable=True \
++    actor_rollout_ref.rollout.drafter.enable_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.model_path=${DRAFTER_PATH} \
++    actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLARE \
++    actor_rollout_ref.rollout.drafter.training.collect_hidden_states_from_old_logprob=True \
++    actor_rollout_ref.rollout.drafter.training.old_logprob_hidden_capture_impl=forward_hook \
++    actor_rollout_ref.rollout.drafter.training.dflare_block_size=16 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS} \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=7 \
++    actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=9 \
++    actor_rollout_ref.rollout.drafter.training.dflare_mask_token_id=${DFLARE_MASK_TOKEN_ID} \
++    actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW} \
++    actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=${DFLARE_LOSS_MODE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=${DFLARE_GAMMA_SCHEDULE} \
++    actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=${DFLARE_LOSS_DECAY_GAMMA} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_start=${DFLARE_GAMMA_START} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_max=${DFLARE_GAMMA_MAX} \
++    actor_rollout_ref.rollout.drafter.training.dflare_gamma_total_steps=${DFLARE_GAMMA_TOTAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=true \
++    actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=${DFLARE_NPU_FUSION_ATTENTION} \
++    actor_rollout_ref.rollout.drafter.training.lr=${DRAFTER_LR} \
++    actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${DRAFTER_BATCH_SIZE_PER_GPU} \
++    actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE} \
++    actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN} \
++    actor_rollout_ref.rollout.drafter.training.is_offload_param=True \
++    actor_rollout_ref.rollout.drafter.training.is_offload_optimizer=True \
++    actor_rollout_ref.rollout.drafter.training.park_hccl_after_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.rollout.spec_steps=1 \
++    actor_rollout_ref.rollout.drafter.rollout.spec_topk=1 \
++    actor_rollout_ref.rollout.drafter.rollout.spec_verify_tokens=15 \
++    actor_rollout_ref.rollout.drafter.training.step=${DRAFTER_TRAIN_STEPS_PER_CYCLE} \
++    actor_rollout_ref.rollout.drafter.training.max_collect_samples_per_step_per_replica=16 \
++    actor_rollout_ref.rollout.drafter.training.max_collect_tokens_per_step_per_replica=${MAX_COLLECT_TOKENS_PER_STEP_PER_REPLICA} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_mode=${HIDDEN_STATE_WINDOW_MODE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_window_tokens_per_sample=${HIDDEN_STATE_WINDOW_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_min_response_tokens=${HIDDEN_STATE_MIN_RESPONSE_TOKENS} \
++    actor_rollout_ref.rollout.drafter.training.hidden_state_max_tokens_per_sample=${HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE} \
++    actor_rollout_ref.rollout.drafter.training.collect_interval_steps=${COLLECT_INTERVAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.training_interval_steps=${TRAINING_INTERVAL_STEPS} \
++    actor_rollout_ref.rollout.drafter.training.publish_async=False \
++    actor_rollout_ref.rollout.drafter.training.publish_dtype=bf16 \
++    actor_rollout_ref.rollout.drafter.training.publish_trainable_only_export=True \
++    actor_rollout_ref.rollout.drafter.training.draft_update_weights_bucket_megabytes=512 \
++    actor_rollout_ref.rollout.drafter.training.draft_update_pause_generation=True \
++    actor_rollout_ref.rollout.drafter.training.draft_update_flush_before=False \
++    actor_rollout_ref.rollout.drafter.training.draft_update_flush_after=True \
++    actor_rollout_ref.rollout.load_format="auto" \
++    actor_rollout_ref.actor.strategy=fsdp2 \
++    algorithm.use_kl_in_reward=False \
++    trainer.device=npu \
++    trainer.val_before_train=False \
++    trainer.critic_warmup=0 \
++    trainer.logger='["console"]' \
++    trainer.project_name=${project_name} \
++    trainer.experiment_name=${exp_name} \
++    trainer.n_gpus_per_node=${ppo_npus_per_node} \
++    trainer.nnodes=1 \
++    trainer.default_local_dir=${CKPTS_DIR} \
++    trainer.total_training_steps=${TOTAL_TRAINING_STEPS} \
++    trainer.save_freq=20 \
++    trainer.test_freq=5 \
++    trainer.total_epochs=6 "$@"
+diff --git a/examples/qwen3-4b-dflare/05_streaming_online_drafter_only_npu_4card.sh b/examples/qwen3-4b-dflare/05_streaming_online_drafter_only_npu_4card.sh
+new file mode 100755
+index 0000000..d070f37
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/05_streaming_online_drafter_only_npu_4card.sh
+@@ -0,0 +1,274 @@
++#!/usr/bin/env bash
++# Copyright 2026 Bytedance Ltd. and/or its affiliates
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++set -euo pipefail
++
++# Ascend 910B 4-card (4 x 64 GB HBM) single-node ONLINE STREAMING training script
++# that FREEZES Qwen3-4B (target) and trains ONLY the DFlare draft model — with
++# NO Stage-1 disk cache and NO RL reward dataset required.
++#
++# Default 4-card split (overridable via VLLM_DEVICES / TRAIN_DEVICES):
++#   - NPUs 0,1 (2x TP=1): Frozen Qwen3-4B vLLM-Ascend extract_hidden_states servers
++#     streaming 9-layer hidden states [2,6,10,14,18,22,26,30,34] live.
++#   - NPUs 2,3 (2x DDP) : DFlare 7-layer draft model training (paper mode:
++#     mask_token_id=151669, block_size=16, max_seq=3072, DFLARE_MAX_PACKED_LEN=3072,
++#     full_vocab chunked CE, epoch_step gamma 4.5->9.5).
++#
++# Input JSONL modes:
++#   - prompt_only JSONL (direct output of 01_sample_offline_dataset.py):
++#       keep ON_MISSING_RESPONSE=generate (target vLLM generates responses & extracts
++#       hidden states on the fly).
++#   - responses JSONL (already contains assistant responses, e.g. from Stage 1a):
++#       set ON_MISSING_RESPONSE=skip for maximum prefill-only extraction speed.
++
++case "${LD_PRELOAD:-}" in
++    *libjemalloc*) ;;
++    *)
++        if [ -f /usr/lib/aarch64-linux-gnu/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib/aarch64-linux-gnu/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        elif [ -f /usr/lib64/libjemalloc.so.2 ]; then
++            export LD_PRELOAD="/usr/lib64/libjemalloc.so.2${LD_PRELOAD:+:$LD_PRELOAD}"
++        fi
++        ;;
++esac
++export MALLOC_CONF="${MALLOC_CONF:-narenas:8,thp:never,metadata_thp:disabled,dirty_decay_ms:0,muzzy_decay_ms:0}"
++export SPECO_JEMALLOC_RECLAIM_MODE="${SPECO_JEMALLOC_RECLAIM_MODE:-purge}"
++export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
++export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
++export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
++
++script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
++repo_root=$(cd -- "${script_dir}/../.." && pwd)
++cd "${repo_root}"
++
++# ---------- Paths ----------
++PYTHON_BIN=${PYTHON_BIN:-python3}
++MODEL_PATH=${MODEL_PATH:-/path/to/Qwen3-4B}
++TRAIN_FILE=${TRAIN_FILE:-/path/to/dflare_sampled_100000_prompt_only.jsonl}
++DRAFTER_PATH=${DRAFTER_PATH:-}
++DRAFT_CKPTS_DIR=${DRAFT_CKPTS_DIR:-/path/to/qwen3_4b_dflare_streaming_ckpts_npu_4card}
++
++# ---------- 4-card NPU split: Frozen Target vLLM + Drafter Training ----------
++DEVICE_ENV=${DEVICE_ENV:-ASCEND_RT_VISIBLE_DEVICES}
++VLLM_DEVICES=${VLLM_DEVICES:-0,1}
++VLLM_TP=${VLLM_TP:-1}
++TRAIN_DEVICES=${TRAIN_DEVICES:-2,3}
++VLLM_HOST=${VLLM_HOST:-127.0.0.1}
++VLLM_BASE_PORT=${VLLM_BASE_PORT:-8000}
++VLLM_GPU_MEMORY_UTILIZATION=${VLLM_GPU_MEMORY_UTILIZATION:-0.85}
++VLLM_MAX_NUM_SEQS=${VLLM_MAX_NUM_SEQS:-128}
++VLLM_READY_TIMEOUT_SECONDS=${VLLM_READY_TIMEOUT_SECONDS:-300}
++VLLM_LOG_DIR=${VLLM_LOG_DIR:-/tmp/speco-qwen3-4b-dflare-streaming-vllm-logs-4card}
++HIDDEN_STATES_TMP_DIR=${HIDDEN_STATES_TMP_DIR:-/tmp/speco-qwen3-4b-dflare-streaming-hs-4card}
++
++IFS=',' read -r -a VLLM_DEV_ARR <<< "${VLLM_DEVICES}"
++IFS=',' read -r -a TRAIN_DEV_ARR <<< "${TRAIN_DEVICES}"
++TRAIN_NPUS=${TRAIN_NPUS:-${#TRAIN_DEV_ARR[@]}}
++vllm_dev_count=${#VLLM_DEV_ARR[@]}
++if (( vllm_dev_count % VLLM_TP != 0 )); then
++    echo "VLLM_DEVICES count (${vllm_dev_count}) must be divisible by VLLM_TP (${VLLM_TP})" >&2
++    exit 2
++fi
++service_count=$((vllm_dev_count / VLLM_TP))
++
++# ---------- Qwen3-4B DFlare contract & paper hyperparameters ----------
++VLLM_AUX_HIDDEN_STATE_LAYER_IDS=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS:-'[2,6,10,14,18,22,26,30,34]'}
++DFLARE_BLOCK_SIZE=${DFLARE_BLOCK_SIZE:-16}
++DFLARE_NUM_ANCHORS=${DFLARE_NUM_ANCHORS:-256}
++DFLARE_NUM_HIDDEN_LAYERS=${DFLARE_NUM_HIDDEN_LAYERS:-7}
++DFLARE_NUM_TARGET_LAYERS=${DFLARE_NUM_TARGET_LAYERS:-9}
++DFLARE_MASK_TOKEN_ID=${DFLARE_MASK_TOKEN_ID:-151669}
++DFLARE_FUSION_INIT_MODE=${DFLARE_FUSION_INIT_MODE:-distance_prior}
++DFLARE_FUSION_INIT_ALPHA=${DFLARE_FUSION_INIT_ALPHA:-2.0}
++DFLARE_USE_HETEROGENEOUS_KV=${DFLARE_USE_HETEROGENEOUS_KV:-true}
++DFLARE_USE_FUSION_SOFTMAX=${DFLARE_USE_FUSION_SOFTMAX:-true}
++
++DFLARE_MAX_WINDOW=${DFLARE_MAX_WINDOW:-0}
++DFLARE_LOSS_MODE=${DFLARE_LOSS_MODE:-full_vocab}
++DFLARE_CE_CHUNK_SIZE=${DFLARE_CE_CHUNK_SIZE:-1024}
++DFLARE_ACTIVATION_CHECKPOINTING=${DFLARE_ACTIVATION_CHECKPOINTING:-true}
++DFLARE_NPU_FUSION_ATTENTION=${DFLARE_NPU_FUSION_ATTENTION:-false}
++DFLARE_PACKING_ENABLE=${DFLARE_PACKING_ENABLE:-true}
++DFLARE_MAX_PACKED_LEN=${DFLARE_MAX_PACKED_LEN:-3072}
++
++DFLARE_GAMMA_SCHEDULE=${DFLARE_GAMMA_SCHEDULE:-epoch_step} # epoch_step | linear | fixed
++DFLARE_LOSS_DECAY_GAMMA=${DFLARE_LOSS_DECAY_GAMMA:-7.0}
++DFLARE_GAMMA_START=${DFLARE_GAMMA_START:-4.5}
++DFLARE_GAMMA_MAX=${DFLARE_GAMMA_MAX:-9.5}
++DFLARE_GAMMA_EPOCH_INCREMENT=${DFLARE_GAMMA_EPOCH_INCREMENT:-1.0}
++
++TRAINING_STRATEGY=${TRAINING_STRATEGY:-ddp}
++PRODUCER_MAX_SEQUENCE_LENGTH=${PRODUCER_MAX_SEQUENCE_LENGTH:-3072}
++PRODUCER_MAX_FEATURE_LENGTH=${PRODUCER_MAX_FEATURE_LENGTH:-0}
++PRODUCER_GENERATION_MAX_TOKENS=${PRODUCER_GENERATION_MAX_TOKENS:-2560}
++ON_MISSING_RESPONSE=${ON_MISSING_RESPONSE:-generate}
++
++BATCH_SIZE_PER_GPU=${BATCH_SIZE_PER_GPU:-4} # 2 NPUs x 4 = GBS 8 (or 8 -> GBS 16)
++EPOCHS=${EPOCHS:-6}
++LEARNING_RATE=${LEARNING_RATE:-6e-4}
++LR_SCHEDULER_TYPE=${LR_SCHEDULER_TYPE:-global_cosine}
++WARMUP_RATIO=${WARMUP_RATIO:-0.04}
++MIN_LR_RATIO=${MIN_LR_RATIO:-0.0}
++
++if [[ -z "${NUM_SAMPLES:-}" ]]; then
++    if [[ -f "${TRAIN_FILE}" && "${TRAIN_FILE,,}" == *.jsonl ]]; then
++        NUM_SAMPLES=$(wc -l < "${TRAIN_FILE}" | tr -d '[:space:]')
++    else
++        NUM_SAMPLES=100000
++    fi
++fi
++GLOBAL_BATCH_SIZE=$((TRAIN_NPUS * BATCH_SIZE_PER_GPU))
++STEPS_PER_EPOCH=${STEPS_PER_EPOCH:-$((NUM_SAMPLES / GLOBAL_BATCH_SIZE))}
++if (( STEPS_PER_EPOCH < 1 )); then
++    STEPS_PER_EPOCH=1
++fi
++MAX_STEPS=${MAX_STEPS:-$((STEPS_PER_EPOCH * EPOCHS))}
++LR_DECAY_STEPS=${LR_DECAY_STEPS:-${MAX_STEPS}}
++if [[ -z "${LR_WARMUP_STEPS:-}" ]]; then
++    LR_WARMUP_STEPS=$("${PYTHON_BIN}" -c "m=int(${MAX_STEPS}); r=float(${WARMUP_RATIO}); print(min(max(int(round(m*r)), 1), max(m-1, 0)))")
++fi
++SAVE_INTERVAL_STEPS=${SAVE_INTERVAL_STEPS:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_STEPS_PER_EPOCH=${DFLARE_GAMMA_STEPS_PER_EPOCH:-${STEPS_PER_EPOCH}}
++DFLARE_GAMMA_TOTAL_STEPS=${DFLARE_GAMMA_TOTAL_STEPS:-${MAX_STEPS}}
++
++SCHEDULER_MAX_PENDING=${PRODUCER_MAX_PENDING_SAMPLES:-512}
++CONSUMER_BATCH_WORKERS=${CONSUMER_BATCH_WORKERS:-4}
++CONSUMER_PREFETCH_BATCHES=${CONSUMER_PREFETCH_BATCHES:-4}
++if [[ -z "${PRODUCER_SHUFFLE:-}" ]]; then
++    case "${TRAIN_FILE,,}" in
++        *.parquet|*.pq) PRODUCER_SHUFFLE=false ;;
++        *) PRODUCER_SHUFFLE=true ;;
++    esac
++fi
++
++PIDS=()
++cleanup() {
++    if (( ${#PIDS[@]} > 0 )); then
++        kill "${PIDS[@]}" 2>/dev/null || true
++        wait "${PIDS[@]}" 2>/dev/null || true
++        PIDS=()
++    fi
++}
++trap cleanup EXIT INT TERM
++
++mkdir -p "${VLLM_LOG_DIR}"
++SPEC_CFG=$(printf '{"method":"extract_hidden_states","num_speculative_tokens":1,"draft_model_config":{"hf_config":{"eagle_aux_hidden_state_layer_ids":%s}}}' "${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}")
++ENDPOINTS=()
++for ((service_index = 0; service_index < service_count; service_index++)); do
++    first_device=$((service_index * VLLM_TP))
++    service_devices=${VLLM_DEV_ARR[first_device]}
++    for ((tp_index = 1; tp_index < VLLM_TP; tp_index++)); do
++        service_devices+=",${VLLM_DEV_ARR[first_device + tp_index]}"
++    done
++    port=$((VLLM_BASE_PORT + service_index))
++    svc_hs_dir="${HIDDEN_STATES_TMP_DIR}/service-${service_index}"
++    mkdir -p "${svc_hs_dir}"
++    kv_cfg=$(printf '{"kv_connector":"ExampleHiddenStatesConnector","kv_role":"kv_producer","kv_connector_extra_config":{"shared_storage_path":"%s","use_synchronization_lock":true}}' "${svc_hs_dir}")
++    log_file="${VLLM_LOG_DIR}/vllm_svc${service_index}_port${port}.log"
++    env "${DEVICE_ENV}=${service_devices}" vllm serve "${MODEL_PATH}" \
++        --host "${VLLM_HOST}" \
++        --port "${port}" \
++        --tensor-parallel-size "${VLLM_TP}" \
++        --gpu-memory-utilization "${VLLM_GPU_MEMORY_UTILIZATION}" \
++        --max-num-seqs "${VLLM_MAX_NUM_SEQS}" \
++        --max-model-len "${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++        --speculative-config "${SPEC_CFG}" \
++        --kv-transfer-config "${kv_cfg}" \
++        --no-enable-chunked-prefill \
++        >"${log_file}" 2>&1 &
++    PIDS+=("$!")
++    ENDPOINTS+=("http://${VLLM_HOST}:${port}/v1")
++done
++
++SPECO_VLLM_ENDPOINTS=$(IFS=,; echo "[${ENDPOINTS[*]}]")
++echo "[Qwen3-4B 4-card Streaming Frozen-Target] vllm_devices=${VLLM_DEVICES} (${service_count}x TP=${VLLM_TP}) " \
++     "train_devices=${TRAIN_DEVICES} (${TRAIN_NPUS} NPUs) gbs=${GLOBAL_BATCH_SIZE} max_steps=${MAX_STEPS}"
++"${PYTHON_BIN}" tools/wait_for_vllm_endpoints.py \
++    --endpoints "${SPECO_VLLM_ENDPOINTS}" \
++    --timeout-seconds "${VLLM_READY_TIMEOUT_SECONDS}"
++
++export "${DEVICE_ENV}=${TRAIN_DEVICES}" SPECO_VLLM_ENDPOINTS
++
++PYTHONUNBUFFERED=1 "${PYTHON_BIN}" -m verl_speco.standalone_tq_training_launcher \
++    speco.draft_training.runtime_backend=ray \
++    speco.draft_training.standalone=True \
++    speco.draft_training.nnodes=1 \
++    "speco.draft_training.num_gpus_per_node=${TRAIN_NPUS}" \
++    speco.draft_training.data_source=online \
++    "speco.draft_training.scheduler.low_watermark_samples=${SCHEDULER_LOW_WATERMARK_SAMPLES:-$((SCHEDULER_MAX_PENDING / 2))}" \
++    "speco.draft_training.scheduler.high_watermark_samples=${SCHEDULER_HIGH_WATERMARK_SAMPLES:-${SCHEDULER_MAX_PENDING}}" \
++    "data.train_files=${TRAIN_FILE}" \
++    "actor_rollout_ref.model.path=${MODEL_PATH}" \
++    actor_rollout_ref.actor.strategy=fsdp2 \
++    actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
++    actor_rollout_ref.rollout.drafter.enable=True \
++    actor_rollout_ref.rollout.drafter.enable_drafter_training=True \
++    actor_rollout_ref.rollout.drafter.speculative_algorithm=DFLARE \
++    "actor_rollout_ref.rollout.drafter.model_path=${DRAFTER_PATH}" \
++    "actor_rollout_ref.rollout.drafter.checkpoint_path=${DRAFT_CKPTS_DIR}" \
++    actor_rollout_ref.rollout.drafter.training.mode=offline \
++    "actor_rollout_ref.rollout.drafter.training.strategy=${TRAINING_STRATEGY}" \
++    actor_rollout_ref.rollout.drafter.training.gradient_accumulation_steps=1 \
++    actor_rollout_ref.rollout.drafter.training.use_logits=False \
++    actor_rollout_ref.rollout.drafter.training.preserve_prompt_hidden_states=true \
++    "actor_rollout_ref.rollout.drafter.training.packing.enable=${DFLARE_PACKING_ENABLE}" \
++    "actor_rollout_ref.rollout.drafter.training.packing.max_packed_len=${DFLARE_MAX_PACKED_LEN}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_batch_workers=${CONSUMER_BATCH_WORKERS}" \
++    "actor_rollout_ref.rollout.drafter.training.transfer_queue.consumer_prefetch_batches=${CONSUMER_PREFETCH_BATCHES}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_block_size=${DFLARE_BLOCK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_anchors=${DFLARE_NUM_ANCHORS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_hidden_layers=${DFLARE_NUM_HIDDEN_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_num_target_layers=${DFLARE_NUM_TARGET_LAYERS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_mask_token_id=${DFLARE_MASK_TOKEN_ID}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_mode=${DFLARE_FUSION_INIT_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_fusion_init_alpha=${DFLARE_FUSION_INIT_ALPHA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_heterogeneous_kv=${DFLARE_USE_HETEROGENEOUS_KV}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_use_fusion_softmax=${DFLARE_USE_FUSION_SOFTMAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_schedule=${DFLARE_GAMMA_SCHEDULE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_decay_gamma=${DFLARE_LOSS_DECAY_GAMMA}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_start=${DFLARE_GAMMA_START}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_max=${DFLARE_GAMMA_MAX}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_steps_per_epoch=${DFLARE_GAMMA_STEPS_PER_EPOCH}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_epoch_increment=${DFLARE_GAMMA_EPOCH_INCREMENT}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_gamma_total_steps=${DFLARE_GAMMA_TOTAL_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_max_window=${DFLARE_MAX_WINDOW}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_loss_mode=${DFLARE_LOSS_MODE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_ce_chunk_size=${DFLARE_CE_CHUNK_SIZE}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_activation_checkpointing=${DFLARE_ACTIVATION_CHECKPOINTING}" \
++    "actor_rollout_ref.rollout.drafter.training.dflare_npu_fusion_attention=${DFLARE_NPU_FUSION_ATTENTION}" \
++    "actor_rollout_ref.rollout.drafter.training.max_steps=${MAX_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.batch_size_per_gpu=${BATCH_SIZE_PER_GPU}" \
++    actor_rollout_ref.rollout.drafter.training.optimizer=adamw \
++    "actor_rollout_ref.rollout.drafter.training.lr=${LEARNING_RATE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_warmup_steps=${LR_WARMUP_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_scheduler_type=${LR_SCHEDULER_TYPE}" \
++    "actor_rollout_ref.rollout.drafter.training.lr_decay_steps=${LR_DECAY_STEPS}" \
++    "actor_rollout_ref.rollout.drafter.training.min_lr_ratio=${MIN_LR_RATIO}" \
++    "actor_rollout_ref.rollout.drafter.training.save_interval_steps=${SAVE_INTERVAL_STEPS}" \
++    actor_rollout_ref.rollout.drafter.training.save_final_checkpoint=true \
++    "speco.standalone_tq_producer.vllm_aux_hidden_state_layer_ids=${VLLM_AUX_HIDDEN_STATE_LAYER_IDS}" \
++    "speco.standalone_tq_producer.on_missing_response=${ON_MISSING_RESPONSE}" \
++    "speco.standalone_tq_producer.max_pending_samples=${SCHEDULER_MAX_PENDING}" \
++    "speco.standalone_tq_producer.max_inflight_requests=${VLLM_MAX_INFLIGHT_REQUESTS:-32}" \
++    "speco.standalone_tq_producer.per_endpoint_concurrency=${VLLM_PER_ENDPOINT_CONCURRENCY:-16}" \
++    "speco.standalone_tq_producer.max_sequence_length=${PRODUCER_MAX_SEQUENCE_LENGTH}" \
++    "speco.standalone_tq_producer.max_feature_length=${PRODUCER_MAX_FEATURE_LENGTH}" \
++    "speco.standalone_tq_producer.generation_max_tokens=${PRODUCER_GENERATION_MAX_TOKENS}" \
++    "speco.standalone_tq_producer.shuffle=${PRODUCER_SHUFFLE}" \
++    "speco.standalone_tq_producer.shuffle_seed=${PRODUCER_SHUFFLE_SEED:-42}" \
++    trainer.device=npu \
++    trainer.project_name=verl_dflare_drafter \
++    trainer.experiment_name=qwen3_4b_dflare_streaming_frozen_target_npu_4card \
++    'trainer.logger=["console"]' \
++    "$@"
+diff --git a/examples/qwen3-4b-dflare/README.md b/examples/qwen3-4b-dflare/README.md
+new file mode 100644
+index 0000000..b9cf00e
+--- /dev/null
++++ b/examples/qwen3-4b-dflare/README.md
+@@ -0,0 +1,222 @@
++# Qwen3-4B DFlare 昇腾 910B（4 卡 / 8 卡）训练套件
++
++本目录提供 **Qwen3-4B + DFlare** 在 **Ascend 910B（4 卡 / 8 卡 × 64 GB HBM）** 上按论文方法模式运行的全流程脚本，涵盖：离线 HuggingFace 数据集按比例抽样、二阶段训练（Stage 1 回复重生成与 9 层隐状态提取 + Stage 2 独立 Drafter 训练）、在线 GRPO 协同训练，以及单机 4 卡流式冻结 Target 仅训练草稿模型。
++
++---
++
++## 目录结构
++
++```text
++examples/qwen3-4b-dflare/
++├── README.md                                        # 本使用说明
++├── 01_sample_offline_dataset.py                     # 离线 HF 数据集流式按比例抽样（仅传采样数即可）
++├── 02_stage1_data_prep_npu_4card.sh                 # 910B 4卡 Stage 1：4路 TP=1 回复重生成(T=0.6) + 9层隐状态提取
++├── 02_stage1_data_prep_npu_8card.sh                 # 910B 8卡 Stage 1：8路 TP=1 回复重生成(T=0.6) + 9层隐状态提取
++├── 03_stage2_separate_training_npu_4card.sh         # 910B 4卡 Stage 2：消费离线隐状态，4卡仅训练草稿模型
++├── 03_stage2_separate_training_npu_8card.sh         # 910B 8卡 Stage 2：消费离线隐状态，8卡仅训练草稿模型
++├── 04_online_rl_cotrain_npu_4card.sh                # 910B 4卡 在线 GRPO 协同训练（全序列 + 3072 上限）
++├── 04_online_rl_cotrain_npu_8card.sh                # 910B 8卡 在线 GRPO 协同训练（全序列 + 3072 上限）
++└── 05_streaming_online_drafter_only_npu_4card.sh    # 910B 4卡 单机流式：2卡冻结 Target vLLM + 2卡仅训练草稿（免落盘）
++```
++
++端到端数据流：
++
++```text
++离线 HF 数据集目录 (Nemotron-v2 / Step-3.5-Flash-SFT / CodeAlpaca ...)
++   │
++   ▼  [01_sample_offline_dataset.py]  仅输入总采样数，按论文预设比例流式抽样
++sampled_prompts.jsonl (prompt_only)
++   │
++   ▼  [02_stage1_data_prep_npu_8card.sh]  Stage 1a (T=0.6 重生成) → Stage 1b (9层隐状态提取)
++raw_hidden_dir/ (standalone_raw_hidden: manifest.jsonl + *.safetensors)
++   │
++   ▼  [03_stage2_separate_training_npu_8card.sh]  Stage 2 (6 epochs, epoch_step γ: 4.5→9.5, full_vocab)
++dflare_stage2_ckpt/ (vLLM 兼容 DFlare 7层 Drafter 权重)
++   │
++   ▼  [04_online_rl_cotrain_npu_8card.sh]  在线 GRPO 协同训练 (full 序列采集 + 3072 长度/packing 上限 + SHM 热更新)
++dflare_online_rl_ckpt/
++```
++
++---
++
++## 前置环境与架构契约
++
++1. **运行环境与补丁**（详见 `patches/dflare/README.md`）：
++   - `verl-SpeCo`：分支 `feat/dflare-v0.2.1`（或对 `v0.2.1` 应用 `patches/dflare/verl-speco-0.2.1-dflare.patch`）
++   - `vllm`：`0.26.0`（推荐应用 `patches/dflare/vllm-0.26.0-dflare.patch`；在 `verl-SpeCo` 内未打补丁也会自动回退到 import-only 注册）
++   - `vllm-ascend`：`0.26.0rc2.dev45+g57179dd3e`（需应用 `patches/dflare/vllm-ascend-0.26.0rc2-dflare.patch`）
++2. **Qwen3-4B DFlare 模型契约**（对齐 `Qwen/Qwen3-4B` 与官方 `AngelSlim/Qwen3-4b-dflare`）：
++   - 目标模型：`num_hidden_layers=36`、`hidden_size=2560`、`intermediate_size=9728`、`num_attention_heads=32`
++   - Draft 模型：`dflare_num_hidden_layers=7`、`dflare_num_target_layers=9`、`dflare_block_size=16`、`dflare_mask_token_id=151669`
++   - 目标层映射：vLLM 1-based 输出层 `[2,6,10,14,18,22,26,30,34]` ↔ 0-based `target_layer_ids=[1,5,9,13,17,21,25,29,33]`
++   - 推理验证长度：`spec_steps=1`、`spec_topk=1`、`spec_verify_tokens=15`（$= \text{block\_size} - 1$）
++
++---
++
++## Step 1：离线数据集按比例抽样
++
++脚本：`examples/qwen3-4b-dflare/01_sample_offline_dataset.py`
++
++### 1.1 离线数据目录组织
++
++将从 HuggingFace 离线下载的数据集放在同一根目录（例如 `/data/hf`），脚本会自动识别 `huggingface-cli download` / `snapshot_download`（`.parquet`/`.jsonl`/`.json`/`.arrow`）以及 `datasets.save_to_disk` 目录：
++
++```text
++/data/hf/
++├── Nemotron-Post-Training-Dataset-v2/   # 或 nvidia/Nemotron-Post-Training-Dataset-v2/
++├── Step-3.5-Flash-SFT/                  # 或 stepfun-ai/Step-3.5-Flash-SFT/
++├── CodeAlpaca_20K/                      # 或 CodeAlpaca-20k/ / HuggingFaceH4/CodeAlpaca_20K/
++├── ultrachat_200k/                      # 可选（dflare_ablation 预设）
++└── ShareGPT/                            # 可选（dflare_ablation 预设）
++```
++
++### 1.2 内置论文预设比例（`--preset`）
++
++| 预设名 | 数据集组成与比例 | 说明 |
++| :--- | :--- | :--- |
++| `dflare_2.4m`（默认） | `Nemotron-Post-Training-Dataset-v2` **45%** + `Step-3.5-Flash-SFT` **45%** + `CodeAlpaca` **10%** | DFlare 论文 2.4M 主语料配方 |
++| `dflare_800k` | `Nemotron chat` **30%** + `Nemotron code` **30%** + `Nemotron math` **30%** + `CodeAlpaca` **10%** | DFlare / DFlash 800K 基线配方 |
++| `dflare_ablation` | `UltraChat` **50%** + `ShareGPT` **50%** | 论文消融配方 |
++
++> **自动缺口重分配**：当小数据集（如 `CodeAlpaca_20K` 仅 2 万条）可用条数低于名义配额时，脚本会自动将缺口按剩余数据集的权重比例补齐，确保最终严格产出你指定的总条数（如不需要可加 `--no-redistribute-shortfall`）。
++
++### 1.3 运行示例
++
++```bash
++# 最简用法：配置一次根目录环境变量后，仅传入总采样数即可
++export DFLARE_HF_DATA_ROOT=/data/hf
++python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py 100000
++
++# 指定输出路径、切换预设并开启去重与 Qwen3-4B token 长度过滤
++python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py 100000 \
++  --preset dflare_2.4m \
++  --data-root /data/hf \
++  --deduplicate \
++  --tokenizer-path /models/Qwen3-4B \
++  --max-prompt-tokens 512 \
++  -o /data/qwen3_4b_dflare_100k_prompts.jsonl
++
++# 自定义路径与比例（@比例 写法）
++python3 examples/qwen3-4b-dflare/01_sample_offline_dataset.py -n 100000 \
++  --source nemotron_v2=/data/hf/Nemotron-Post-Training-Dataset-v2@0.45 \
++  --source step35_sft=/data/hf/Step-3.5-Flash-SFT@0.45 \
++  --source codealpaca=/data/hf/CodeAlpaca_20K@0.10 \
++  -o /data/qwen3_4b_dflare_100k_prompts.jsonl
++```
++
++- 默认 `--mode prompt_only`：去掉原始末尾 assistant 回复，供 Stage 1a 由 Qwen3-4B 在 `temperature=0.6` 下重生成对齐目标分布的回复。
++- 若想直接使用原数据集回复跳过 Stage 1a，加 `--mode keep_response`。
++
++---
++
++## Step 2：二阶段训练 — Stage 1 离线数据制备（910B 4卡 / 8卡）
++
++脚本：`02_stage1_data_prep_npu_4card.sh`（4 卡 `0..3`）/ `02_stage1_data_prep_npu_8card.sh`（8 卡 `0..7`）
++
++- 自动按 `TP=1` 拉起 **4 路或 8 路 Qwen3-4B vLLM-Ascend 服务**，依次执行：
++  1. `STAGE=responses`（Stage 1a）：按论文 `TEMPERATURE=0.6`、`PRODUCER_MAX_SEQUENCE_LENGTH=3072` 生成目标模型回复 JSONL。
++  2. `STAGE=hidden`（Stage 1b）：开启 `method=extract_hidden_states` 提取 `[2,6,10,14,18,22,26,30,34]` 9 层原始隐状态，默认 `INCLUDE_FINAL_HIDDEN=false`（纯 CE 论文目标不需第 36 层，节省约 10% 磁盘与 I/O），产出 `standalone_raw_hidden` 目录。
++
++```bash
++# 4 卡运行示例（8 卡替换为 02_stage1_data_prep_npu_8card.sh）
++MODEL_PATH=/models/Qwen3-4B \
++PROMPT_INPUT=/data/qwen3_4b_dflare_100k_prompts.jsonl \
++RESPONSE_OUTPUT=/data/qwen3_4b_dflare_100k_responses.jsonl \
++HIDDEN_OUTPUT_DIR=/data/qwen3_4b_dflare_100k_raw_hidden \
++STAGE=all \
++bash examples/qwen3-4b-dflare/02_stage1_data_prep_npu_4card.sh
++```
++
++> 若 Step 1 采用了 `--mode keep_response`，可直接设置 `STAGE=hidden` 跳过 Stage 1a，把抽样文件填到 `RESPONSE_OUTPUT`。
++
++---
++
++## Step 3：二阶段训练 — Stage 2 独立 DFlare 训练（910B 4卡 / 8卡，论文模式）
++
++脚本：`03_stage2_separate_training_npu_4card.sh`（4 卡）/ `03_stage2_separate_training_npu_8card.sh`（8 卡）
++
++核心配置与论文对齐：
++- **输入**：`DATA_SOURCE=saved_hidden`，`TRAIN_FILE` 指向 Stage 1b 生成的目录（不是 `manifest.jsonl` 文件）。
++- **全序列与 packing 上限**：`PRODUCER_MAX_SEQUENCE_LENGTH=3072`、`PRODUCER_MAX_FEATURE_LENGTH=0`、`dflare_max_window=0`、`preserve_prompt_hidden_states=true`、`packing.enable=true`、`DFLARE_MAX_PACKED_LEN=3072`。
++- **精确全词表 CE + 64 GB 显存护栏**：`dflare_loss_mode=full_vocab` + `dflare_ce_chunk_size=1024` + `dflare_activation_checkpointing=true`。
++- **渐进式位置衰减（论文 Appendix A.1）**：`dflare_gamma_schedule=epoch_step`（$\gamma_0=4.5$，每 epoch $+1.0$ 至 $9.5$）；支持切为 `linear`（Eq. 6）或 `fixed`（常数 `7.0`）。
++- **优化器与调度**：AdamW，`lr=6e-4`，`global_cosine`，`warmup_ratio=0.04`，`min_lr_ratio=0.0`，`epochs=6`，步数自动按 `manifest.jsonl` 行数与全局 batch 计算。
++
++```bash
++# 4 卡运行示例（4x4=GBS 16；设 BATCH_SIZE_PER_GPU=8 可达 GBS 32）
++DATA_SOURCE=saved_hidden \
++MODEL_PATH=/models/Qwen3-4B \
++TRAIN_FILE=/data/qwen3_4b_dflare_100k_raw_hidden \
++DRAFT_CKPTS_DIR=/checkpoints/qwen3_4b_dflare_stage2_npu_4card \
++BATCH_SIZE_PER_GPU=4 \
++DFLARE_MAX_PACKED_LEN=3072 \
++bash examples/qwen3-4b-dflare/03_stage2_separate_training_npu_4card.sh
++```
++
++> **单机 4 卡免落盘流式模式（冻结 Target 仅训练草稿）**：
++> 若不想落盘 Stage 1 隐状态，可直接运行 `05_streaming_online_drafter_only_npu_4card.sh`（默认卡 `0,1` 跑 2 路冻结 Qwen3-4B vLLM 提取隐状态，卡 `2,3` 跑 2 卡 DDP 训练草稿模型）：
++> ```bash
++> MODEL_PATH=/models/Qwen3-4B \
++> TRAIN_FILE=/data/qwen3_4b_dflare_100k_prompts.jsonl \
++> ON_MISSING_RESPONSE=generate \
++> DRAFT_CKPTS_DIR=/checkpoints/qwen3_4b_dflare_streaming_npu_4card \
++> bash examples/qwen3-4b-dflare/05_streaming_online_drafter_only_npu_4card.sh
++> ```
++
++> **关于 Stage 2 的 `DFLARE_MAX_PACKED_LEN=3072` 与 `BATCH_SIZE_PER_GPU`**：
++> - `saved_hidden` 参考训练要求 `gradient_accumulation_steps=1`，因此全局 batch $= 8 \times \text{BATCH\_SIZE\_PER\_GPU}$（`4` → GBS=32，`8` → GBS=64）。
++> - 开启 `packing.enable=true` 且 `DFLARE_MAX_PACKED_LEN=3072` 时，单卡单步拼接长度严格不超过 `3072`（恰为 `block_size=16` 的整数倍），能牢牢锁住 910B 64 GB HBM 峰值；但当 `BATCH_SIZE_PER_GPU > 1` 且该微批中多条样本总长超过 `3072` 时，`_pack()` 会跳过超出 `3072` 的样本。
++> - 如需在 `BATCH_SIZE_PER_GPU=4` 时**零样本跳过**，请视显存余量将 `DFLARE_MAX_PACKED_LEN` 调大（如 `6144` / `0`）或启用 `DFLARE_NPU_FUSION_ATTENTION=true`。
++
++---
++
++## Step 4：在线 RL（GRPO）协同训练（910B 4卡 / 8卡，论文模式）
++
++脚本：`04_online_rl_cotrain_npu_4card.sh`（4 卡）/ `04_online_rl_cotrain_npu_8card.sh`（8 卡）
++
++核心配置与项目最新改造对齐：
++- **Qwen3-4B 4卡 / 8卡拓扑**：`GEN_TP=1`（4 卡为 4 路独立推理副本、`data.train_batch_size=32`、`rollout.n=4`、`ROLLOUT_GPU_MEM_UTIL=0.65`；8 卡为 8 路副本、`train_batch_size=64`、`rollout.n=5`、`ROLLOUT_GPU_MEM_UTIL=0.70`），`TRAIN_SP=2`（Ulysses SP=2；即便设 `TRAIN_SP=1`，底层 `OLD_LOGPROB_SPARSE_CAPTURE_KEY` 也能保持稀疏捕获）。
++- **论文全序列采集默认开启（`DFLARE_FULL_SEQUENCE=1`）**：
++  - `hidden_state_window_mode=full` + `dflare_max_window=0` + `max_collect_tokens_per_step_per_replica=0`
++  - `HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=3072` + `DFLARE_MAX_PACKED_LEN=3072`（与论文 `max_sequence_length=3072` 及 `block_size=16` 精确对齐，杜绝长样本撑爆 64 GB HBM）
++  - `dflare_loss_mode=full_vocab` + `dflare_ce_chunk_size=1024` + `dflare_activation_checkpointing=true`
++  - `rollout.temperature=0.6`、`spec_verify_tokens=15`、`dflare_mask_token_id=151669`
++- **910B 强制护栏**：`additional_config.weight_nz_mode=0`（SHM 原地热更新 `kv_proj_target` 必需）、`cudagraph_mode=FULL_DECODE_ONLY`（ACLGraph）、`is_offload_param/optimizer=True`、`park_hccl_after_drafter_training=True`、`publish_async=False`。
++
++```bash
++# 4 卡运行示例（8 卡替换为 04_online_rl_cotrain_npu_8card.sh）
++MODEL_PATH=/models/Qwen3-4B \
++DRAFTER_PATH=/checkpoints/qwen3_4b_dflare_stage2_npu_4card/latest \
++TRAIN_FILE=/data/rl_train.parquet \
++TEST_FILE=/data/rl_val.parquet \
++CKPTS_DIR=/checkpoints/qwen3_4b_dflare_online_rl_npu_4card \
++DFLARE_FULL_SEQUENCE=1 \
++HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE=3072 \
++DFLARE_MAX_PACKED_LEN=3072 \
++bash examples/qwen3-4b-dflare/04_online_rl_cotrain_npu_4card.sh
++```
++
++> **说明**：在线 GRPO 的 `TRAIN_FILE` / `TEST_FILE` 需使用标准 verl RL Parquet 数据集（含 `prompt`、`data_source`、`reward_model` 等字段）。若希望在线阶段也启用论文 Eq. 6 渐进式 $\gamma$ 升温，额外传入 `DFLARE_GAMMA_SCHEDULE=linear` 即可。
++
++---
++
++## 常用环境变量速查与 910B 显存调优
++
++| 环境变量 | Stage 2 默认值 | Online 默认值 | 作用说明 |
++| :--- | :--- | :--- | :--- |
++| `MODEL_PATH` | `/path/to/Qwen3-4B` | `/path/to/Qwen3-4B` | Qwen3-4B 目标模型路径 |
++| `DFLARE_MASK_TOKEN_ID` | `151669` | `151669` | 与 `AngelSlim/Qwen3-4b-dflare` 对齐 |
++| `DFLARE_MAX_WINDOW` | `0` | `0` | `0` 关闭训练端 512 截断 |
++| `HIDDEN_STATE_MAX_TOKENS_PER_SAMPLE` | — | `3072` | 在线全序列采集单样本最大 token 数 |
++| `DFLARE_MAX_PACKED_LEN` | `3072` | `3072` | Packing 单行最大长度（`16` 的倍数） |
++| `DFLARE_NUM_ANCHORS` | `256` | `128` | 稠密 SDPA 下的 64 GB 安全值；开启 `DFLARE_NPU_FUSION_ATTENTION=true` 后可调至 `256`~`512` |
++| `DFLARE_CE_CHUNK_SIZE` | `1024` | `1024` | 分块全词表 CE，防止 `[active, 151936]` fp32 峰值 OOM |
++| `DFLARE_NPU_FUSION_ATTENTION` | `false` | `false` | 设为 `true` 启用 `torch_npu.npu_fusion_attention`，显著降低长序列注意力显存 |
++| `DFLARE_GAMMA_SCHEDULE` | `epoch_step` | `fixed` | `epoch_step`（4.5→9.5）/ `linear` / `fixed`（7.0） |
++| `VLLM_USE_V2_MODEL_RUNNER` | — | `0` | `0` 走 MRV1（`AscendDflashProposer`），`1` 走 MRV2（`AscendDFlashSpeculator`） |
++
++### 910B 常见问题排查
++
++1. **热更新报错或权重不同步**：确认未覆盖 `+actor_rollout_ref.rollout.engine_kwargs.vllm.additional_config.weight_nz_mode=0`。
++2. **Drafter 训练阶段 HBM OOM**：保持 `dflare_activation_checkpointing=true` 与 `dflare_ce_chunk_size=1024`；在确认当前 CANN 支持后优先尝试 `DFLARE_NPU_FUSION_ATTENTION=true`，或降低 `DFLARE_NUM_ANCHORS` / `ROLLOUT_GPU_MEM_UTIL`（如 `0.60`）。
++3. **ARM 宿主机内存持续增长**：脚本已自动 `LD_PRELOAD` `libjemalloc.so.2` 并设置 `SPECO_JEMALLOC_RECLAIM_MODE=purge`，请确保容器内已安装 `libjemalloc`。
 diff --git a/examples/run_qwen3-8b_drafter_dflare_separate_training.sh b/examples/run_qwen3-8b_drafter_dflare_separate_training.sh
 new file mode 100755
 index 0000000..b27c4d5
@@ -660,10 +3970,10 @@ index 0000000..858f709
 +    trainer.total_epochs=6 "$@"
 diff --git a/tests/integration/test_dflare_ascend_contract.py b/tests/integration/test_dflare_ascend_contract.py
 new file mode 100644
-index 0000000..0eafc87
+index 0000000..8c57439
 --- /dev/null
 +++ b/tests/integration/test_dflare_ascend_contract.py
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,268 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -783,6 +4093,21 @@ index 0000000..0eafc87
 +    assert rope_calls == [{"pos_len": 15, "shape": (15, 16)}]
 +    assert out.shape == (num_layers, num_ctx, nkv, hd)
 +    assert torch.allclose(out[1], all_k[1] * 2.0 + 1.0)
++
++    # Also verify out-of-place rotary_emb (returning a new tensor without mutating input).
++    def fake_out_of_place_rotary_emb(pos, q_or_k, key):
++        assert key is not None
++        assert pos.shape[0] == num_layers * num_ctx
++        return q_or_k + 2.0, key
++
++    out_oop = apply_dflare_ascend_context_k_norm_and_rope(
++        all_k,
++        positions,
++        [make_k_norm(i) for i in range(num_layers)],
++        fake_out_of_place_rotary_emb,
++    )
++    assert out_oop.shape == (num_layers, num_ctx, nkv, hd)
++    assert torch.allclose(out_oop[1], all_k[1] * 2.0 + 2.0)
 +
 +
 +def test_npu_dflare_engine_contract_enforces_weight_nz_mode_zero() -> None:
@@ -919,10 +4244,10 @@ index 0000000..0eafc87
 +    assert "libjemalloc.so.2" in co_text
 diff --git a/tests/integration/test_dflare_backend_contract.py b/tests/integration/test_dflare_backend_contract.py
 new file mode 100644
-index 0000000..7712fbd
+index 0000000..0b9c4ff
 --- /dev/null
 +++ b/tests/integration/test_dflare_backend_contract.py
-@@ -0,0 +1,613 @@
+@@ -0,0 +1,639 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1368,6 +4693,32 @@ index 0000000..7712fbd
 +    assert loaded.num_context_layers == 9
 +    assert loaded.target_layer_ids == [1, 5, 9, 13, 17, 21, 25, 29, 33]
 +
++    # Saving an online-trained checkpoint must preserve runtime model_type="qwen3"
++    # and mirror updated DFlare fields into dflash_config without leaking internals.
++    loaded.block_size = 8
++    exported = loaded.to_diff_dict()
++    assert exported["model_type"] == "qwen3"
++    assert exported["architectures"] == ["DFlareDraftModel"]
++    assert exported["block_size"] == 8
++    assert exported["dflash_config"]["block_size"] == 8
++    assert "_source_checkpoint_config" not in exported
++
++    # External HF checkpoints omitting target_hidden_size inherit hidden_size cleanly.
++    ext_cfg = DFlareConfig.from_dflare_dict(
++        {
++            "architectures": ["DFlareDraftModel"],
++            "model_type": "qwen3",
++            "hidden_size": 2560,
++            "num_hidden_layers": 7,
++            "dflash_config": {
++                "block_size": 16,
++                "target_layer_ids": [1, 5, 9, 13, 17, 21, 25, 29, 33],
++            },
++        }
++    )
++    assert ext_cfg.target_hidden_size == 2560
++    assert ext_cfg.to_dict()["model_type"] == "qwen3"
++
 +
 +def test_dflare_max_window_zero_and_none_keep_full_sequence() -> None:
 +    torch = pytest.importorskip("torch")
@@ -1686,10 +5037,10 @@ index d406daf..d7b2ebb 100644
 +    assert plan["owner_token_counts"] == [48]
 diff --git a/tests/integration/test_vllm_dflare_runtime_contract.py b/tests/integration/test_vllm_dflare_runtime_contract.py
 new file mode 100644
-index 0000000..ed6f7d7
+index 0000000..2f818d7
 --- /dev/null
 +++ b/tests/integration/test_vllm_dflare_runtime_contract.py
-@@ -0,0 +1,215 @@
+@@ -0,0 +1,228 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -1905,6 +5256,19 @@ index 0000000..ed6f7d7
 +    expected_layer3 = raw.view(n, num_target, hidden)[:, 3, :]
 +    for d in range(num_layers):
 +        assert torch.allclose(fused_after[d], expected_layer3, atol=1e-4)
++
++
++def test_speco_draft_method_fallback_recognizes_dflare_model_class() -> None:
++    class DFlareQwen3ForCausalLM:
++        pass
++
++    ext = object.__new__(vllm_runtime.SpecoVLLMColocateWorkerExtension)
++    ext._speco_resolve_draft_proposer = lambda: SimpleNamespace(
++        speculative_config=SimpleNamespace(method="")
++    )
++    ext._speco_resolve_draft_model = lambda: (DFlareQwen3ForCausalLM(), None)
++    assert ext._speco_draft_method() == "dflash"
++    assert ext._speco_is_dflash_draft() is True
 diff --git a/tests/special_standalone/dflare_gpu_smoke.py b/tests/special_standalone/dflare_gpu_smoke.py
 new file mode 100644
 index 0000000..ee21f8d
@@ -3544,10 +6908,10 @@ index f570be0..95f584b 100644
      }
 diff --git a/verl_speco/integration/vllm_dflare_model.py b/verl_speco/integration/vllm_dflare_model.py
 new file mode 100644
-index 0000000..d29b78d
+index 0000000..33bd942
 --- /dev/null
 +++ b/verl_speco/integration/vllm_dflare_model.py
-@@ -0,0 +1,859 @@
+@@ -0,0 +1,861 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -3796,7 +7160,9 @@ index 0000000..d29b78d
 +    all_k_flat = all_k_normed.view(num_layers * num_ctx, kv_size)
 +    positions_repeated = context_positions.repeat(num_layers)
 +    tmpv = all_k_flat.clone()
-+    rotary_emb(positions_repeated, all_k_flat, tmpv)
++    rot_out = rotary_emb(positions_repeated, all_k_flat, tmpv)
++    if isinstance(rot_out, tuple) and len(rot_out) >= 1 and rot_out[0] is not None:
++        all_k_flat = rot_out[0]
 +    return all_k_flat.view(num_layers, num_ctx, nkv, hd)
 +
 +
@@ -4408,7 +7774,7 @@ index 0000000..d29b78d
 +        "DFlareQwen3Model",
 +    ]
 diff --git a/verl_speco/integration/vllm_runtime.py b/verl_speco/integration/vllm_runtime.py
-index f77080a..7eca68e 100644
+index f77080a..bb32c00 100644
 --- a/verl_speco/integration/vllm_runtime.py
 +++ b/verl_speco/integration/vllm_runtime.py
 @@ -86,6 +86,7 @@ _SPECO_VLLM_REQUEST_OUTPUT_STATS_BY_ID: dict[
@@ -4827,8 +8193,17 @@ index f77080a..7eca68e 100644
          patch_vllm_dspark_draft_load_config()
          try:
              instance = super().__new__(cls, **kwargs)
+@@ -5629,7 +5899,7 @@ class SpecoVLLMColocateWorkerExtension(_VLLMWorkerExtensionBase):
+         )
+         if "dspark" in model_type:
+             return "dspark"
+-        if "dflash" in model_type:
++        if "dflash" in model_type or "dflare" in model_type:
+             return "dflash"
+         if "eagle3" in model_type:
+             return "eagle3"
 diff --git a/verl_speco/models/auto.py b/verl_speco/models/auto.py
-index 47bbbc9..aaadd14 100644
+index 47bbbc9..4cd9525 100644
 --- a/verl_speco/models/auto.py
 +++ b/verl_speco/models/auto.py
 @@ -50,6 +50,11 @@ _DFLASH2_ARCHITECTURE_ALIASES = {
@@ -4851,19 +8226,14 @@ index 47bbbc9..aaadd14 100644
          ):
              raise ValueError(f"Architecture {architecture} not supported")
  
-@@ -276,6 +282,15 @@ class AutoDraftModelConfig:
+@@ -276,6 +282,10 @@ class AutoDraftModelConfig:
                  config.setdefault(key, value)
              config["model_type"] = DFlash2Config.model_type
              config["architectures"] = ["DFlash2DraftModel"]
 +        elif architecture in _DFLARE_ARCHITECTURE_ALIASES:
 +            from .dflare import DFlareConfig
 +
-+            config_class = DFlareConfig
-+            nested = config.get("dflash_config") or {}
-+            for key, value in nested.items():
-+                config.setdefault(key, value)
-+            config["model_type"] = DFlareConfig.model_type
-+            config["architectures"] = ["DFlareDraftModel"]
++            return DFlareConfig.from_dflare_dict(config)
          elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
              config = _normalize_eagle3_config_dict(config)
  
@@ -4901,10 +8271,10 @@ index 0000000..d7068a6
 +]
 diff --git a/verl_speco/models/dflare/configuration_dflare.py b/verl_speco/models/dflare/configuration_dflare.py
 new file mode 100644
-index 0000000..5fad690
+index 0000000..ba76a50
 --- /dev/null
 +++ b/verl_speco/models/dflare/configuration_dflare.py
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,164 @@
 +# Copyright 2026 Bytedance Ltd. and/or its affiliates
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -4920,6 +8290,7 @@ index 0000000..5fad690
 +# limitations under the License.
 +from __future__ import annotations
 +
++from copy import deepcopy
 +import json
 +import os
 +
@@ -5012,9 +8383,21 @@ index 0000000..5fad690
 +        self.use_fusion_softmax = bool(use_fusion_softmax)
 +        self.activation_checkpointing = bool(activation_checkpointing)
 +        self.npu_fusion_attention = bool(npu_fusion_attention)
++        self._source_checkpoint_config: dict | None = None
 +
 +    def to_dict(self):
 +        output = super().to_dict()
++        source_config = output.pop("_source_checkpoint_config", None)
++        if isinstance(source_config, dict):
++            merged = deepcopy(source_config)
++            source_model_type = source_config.get("model_type")
++            merged.update(output)
++            # Preserve a vLLM/AutoConfig-consumable runtime model_type (e.g.
++            # "qwen3") so online RL checkpoints exported via save_pretrained
++            # remain directly servable by standalone vLLM.
++            if source_model_type and source_model_type != self.model_type:
++                merged["model_type"] = source_model_type
++            output = merged
 +        nested = dict(output.get("dflash_config") or {})
 +        for key in _NESTED_DFLARE_KEYS:
 +            if output.get(key) is not None:
@@ -5023,20 +8406,39 @@ index 0000000..5fad690
 +            output["dflash_config"] = nested
 +        return output
 +
++    def to_diff_dict(self):
++        if getattr(self, "_source_checkpoint_config", None) is not None:
++            return self.to_dict()
++        return super().to_diff_dict()
++
++    @classmethod
++    def from_dflare_dict(cls, config: dict) -> "DFlareConfig":
++        source_config = deepcopy(config)
++        internal_config = deepcopy(config)
++
++        nested = internal_config.get("dflash_config") or {}
++        if isinstance(nested, dict):
++            for key, value in nested.items():
++                if key not in internal_config:
++                    internal_config[key] = value
++        if (
++            "hidden_size" in internal_config
++            and "target_hidden_size" not in internal_config
++        ):
++            internal_config["target_hidden_size"] = internal_config["hidden_size"]
++
++        internal_config["model_type"] = cls.model_type
++        internal_config["architectures"] = ["DFlareDraftModel"]
++        loaded = cls.from_dict(internal_config)
++        loaded._source_checkpoint_config = source_config
++        return loaded
++
 +    @classmethod
 +    def from_dflare_pretrained(cls, model_path: str) -> "DFlareConfig":
 +        config_path = os.path.join(model_path, "config.json")
 +        with open(config_path, "r", encoding="utf-8") as f:
 +            config = json.load(f)
-+
-+        nested = config.get("dflash_config") or {}
-+        for key in _NESTED_DFLARE_KEYS:
-+            if key not in config and key in nested:
-+                config[key] = nested[key]
-+
-+        config["model_type"] = cls.model_type
-+        config["architectures"] = ["DFlareDraftModel"]
-+        return cls.from_dict(config)
++        return cls.from_dflare_dict(config)
 diff --git a/verl_speco/models/dflare/modeling_dflare.py b/verl_speco/models/dflare/modeling_dflare.py
 new file mode 100644
 index 0000000..a704d3f

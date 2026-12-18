@@ -285,12 +285,7 @@ class AutoDraftModelConfig:
         elif architecture in _DFLARE_ARCHITECTURE_ALIASES:
             from .dflare import DFlareConfig
 
-            config_class = DFlareConfig
-            nested = config.get("dflash_config") or {}
-            for key, value in nested.items():
-                config.setdefault(key, value)
-            config["model_type"] = DFlareConfig.model_type
-            config["architectures"] = ["DFlareDraftModel"]
+            return DFlareConfig.from_dflare_dict(config)
         elif architecture in _EAGLE3_ARCHITECTURE_ALIASES:
             config = _normalize_eagle3_config_dict(config)
 

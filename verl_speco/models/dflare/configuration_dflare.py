@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import os
 
@@ -105,9 +106,21 @@ class DFlareConfig(DFlashConfig):
         self.use_fusion_softmax = bool(use_fusion_softmax)
         self.activation_checkpointing = bool(activation_checkpointing)
         self.npu_fusion_attention = bool(npu_fusion_attention)
+        self._source_checkpoint_config: dict | None = None
 
     def to_dict(self):
         output = super().to_dict()
+        source_config = output.pop("_source_checkpoint_config", None)
+        if isinstance(source_config, dict):
+            merged = deepcopy(source_config)
+            source_model_type = source_config.get("model_type")
+            merged.update(output)
+            # Preserve a vLLM/AutoConfig-consumable runtime model_type (e.g.
+            # "qwen3") so online RL checkpoints exported via save_pretrained
+            # remain directly servable by standalone vLLM.
+            if source_model_type and source_model_type != self.model_type:
+                merged["model_type"] = source_model_type
+            output = merged
         nested = dict(output.get("dflash_config") or {})
         for key in _NESTED_DFLARE_KEYS:
             if output.get(key) is not None:
@@ -116,17 +129,36 @@ class DFlareConfig(DFlashConfig):
             output["dflash_config"] = nested
         return output
 
+    def to_diff_dict(self):
+        if getattr(self, "_source_checkpoint_config", None) is not None:
+            return self.to_dict()
+        return super().to_diff_dict()
+
+    @classmethod
+    def from_dflare_dict(cls, config: dict) -> "DFlareConfig":
+        source_config = deepcopy(config)
+        internal_config = deepcopy(config)
+
+        nested = internal_config.get("dflash_config") or {}
+        if isinstance(nested, dict):
+            for key, value in nested.items():
+                if key not in internal_config:
+                    internal_config[key] = value
+        if (
+            "hidden_size" in internal_config
+            and "target_hidden_size" not in internal_config
+        ):
+            internal_config["target_hidden_size"] = internal_config["hidden_size"]
+
+        internal_config["model_type"] = cls.model_type
+        internal_config["architectures"] = ["DFlareDraftModel"]
+        loaded = cls.from_dict(internal_config)
+        loaded._source_checkpoint_config = source_config
+        return loaded
+
     @classmethod
     def from_dflare_pretrained(cls, model_path: str) -> "DFlareConfig":
         config_path = os.path.join(model_path, "config.json")
         with open(config_path, "r", encoding="utf-8") as f:
             config = json.load(f)
-
-        nested = config.get("dflash_config") or {}
-        for key in _NESTED_DFLARE_KEYS:
-            if key not in config and key in nested:
-                config[key] = nested[key]
-
-        config["model_type"] = cls.model_type
-        config["architectures"] = ["DFlareDraftModel"]
-        return cls.from_dict(config)
+        return cls.from_dflare_dict(config)

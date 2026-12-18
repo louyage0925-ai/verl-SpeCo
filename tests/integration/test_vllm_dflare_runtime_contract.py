@@ -213,3 +213,16 @@ def test_fuse_dflare_hidden_states_matches_reference_and_tracks_live_updates() -
     expected_layer3 = raw.view(n, num_target, hidden)[:, 3, :]
     for d in range(num_layers):
         assert torch.allclose(fused_after[d], expected_layer3, atol=1e-4)
+
+
+def test_speco_draft_method_fallback_recognizes_dflare_model_class() -> None:
+    class DFlareQwen3ForCausalLM:
+        pass
+
+    ext = object.__new__(vllm_runtime.SpecoVLLMColocateWorkerExtension)
+    ext._speco_resolve_draft_proposer = lambda: SimpleNamespace(
+        speculative_config=SimpleNamespace(method="")
+    )
+    ext._speco_resolve_draft_model = lambda: (DFlareQwen3ForCausalLM(), None)
+    assert ext._speco_draft_method() == "dflash"
+    assert ext._speco_is_dflash_draft() is True
